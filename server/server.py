@@ -673,4 +673,6 @@ def main():
     file_server.start()
 
 if __name__ == "__main__":
-    main()
+    # 这个文件作为模块被导入时，不应该执行 main()
+    # 启动服务器的逻辑已经移到根目录的 run_server.py
+    pass
