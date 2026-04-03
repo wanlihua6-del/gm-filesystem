@@ -7,6 +7,7 @@ import json
 import logging
 from queue import Queue
 import time
+import configparser
 
 # Add project root to Python path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -16,18 +17,9 @@ from crypto.sm3_hash import *
 from crypto.sm2_crypto import *
 from client.transfer_manager import TransferManager
 
-HOST = '127.0.0.1'
-PORT = 5000
-
 def setup_logger(name, log_file, level=logging.INFO):
-    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-    file_handler = logging.FileHandler(log_file, encoding='utf-8')
-    file_handler.setFormatter(formatter)
-    logger = logging.getLogger(name)
-    logger.setLevel(level)
-    if not logger.handlers:
-        logger.addHandler(file_handler)
-    return logger
+# ... (rest of the function is unchanged)
+# ...
 
 class ClientLogic:
     def __init__(self, log_callback=print, ui_update_callback=None):
@@ -42,10 +34,16 @@ class ClientLogic:
         self.log_callback = log_callback
         self.ui_update_callback = ui_update_callback
 
+        # 读取配置
+        config = configparser.ConfigParser()
+        config.read('config.ini')
+        self.host = config.get('server', 'host', fallback='127.0.0.1')
+        self.port = config.getint('server', 'port', fallback=12345)
+
     def _connect(self):
         try:
             self.client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.client.connect((HOST, PORT))
+            self.client.connect((self.host, self.port))
             self.log_callback("✓ 已连接到服务器")
             return True
         except Exception as e:

@@ -5,6 +5,8 @@ import json
 import sqlite3
 import hashlib
 from datetime import datetime
+import configparser
+import sys
 
 # 添加项目根目录到 Python 路径
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -12,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from auth_module import rbac_control
 
 class FileServer:
-    def __init__(self, host='127.0.0.1', port=5000, db_path='gmfs.db'):
+    def __init__(self, host, port, db_path='gmfs.db'):
         self.host = host
         self.port = port
         self.server_socket = None
@@ -657,3 +659,18 @@ while True:
     # 每个客户端一个线程
     thread = threading.Thread(target=handle_client, args=(conn, addr))
     thread.start()
+
+def main():
+    # 读取配置文件
+    config = configparser.ConfigParser()
+    config.read('config.ini')
+    
+    server_host = config.get('server', 'host', fallback='127.0.0.1')
+    server_port = config.getint('server', 'port', fallback=12345)
+
+    # 启动服务器
+    file_server = FileServer(host=server_host, port=server_port)
+    file_server.start()
+
+if __name__ == "__main__":
+    main()
