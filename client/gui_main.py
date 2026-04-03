@@ -5,6 +5,7 @@ import sys
 import threading
 import json
 from tkinter import filedialog, messagebox
+import tkinter.ttk as ttk
 
 # Add project root to Python path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -90,6 +91,12 @@ class App(ctk.CTk):
         elif update_type == "offline_files_list":
             if "MainFrame" in self.frames:
                 self.frames["MainFrame"].update_inbox_list(data)
+        elif update_type == "admin_user_list":
+            if "MainFrame" in self.frames:
+                self.frames["MainFrame"].update_admin_user_list(data)
+        elif update_type == "admin_audit_logs":
+            if "MainFrame" in self.frames:
+                self.frames["MainFrame"].update_admin_audit_logs(data)
 
 
 class LoginFrame(ctk.CTkFrame):
@@ -156,6 +163,13 @@ class MainFrame(ctk.CTkFrame):
         self.grid_columnconfigure(2, weight=1) # Task manager
         self.grid_rowconfigure(1, weight=1)
 
+        # --- Panels ---
+        self._setup_left_panel()
+        self._setup_center_panel()
+        self._setup_right_panel()
+
+
+    def _setup_left_panel(self):
         # 1. Left Panel: User Info & Contacts
         left_panel = ctk.CTkFrame(self)
         left_panel.grid(row=0, column=0, rowspan=2, padx=10, pady=10, sticky="nsew")
@@ -173,22 +187,17 @@ class MainFrame(ctk.CTkFrame):
         self.refresh_users_btn = ctk.CTkButton(left_panel, text="刷新用户", command=self.refresh_user_list)
         self.refresh_users_btn.grid(row=3, column=0, padx=10, pady=10)
 
-        # 2. Center Panel: Logs and Messaging
-        center_panel = ctk.CTkFrame(self)
-        center_panel.grid(row=0, column=1, rowspan=2, padx=10, pady=10, sticky="nsew")
-        center_panel.grid_rowconfigure(0, weight=1)
-        center_panel.grid_columnconfigure(0, weight=1)
+    def _setup_center_panel(self):
+        # 2. Center Panel: Will hold the tab view
+        self.center_panel = ctk.CTkFrame(self)
+        self.center_panel.grid(row=0, column=1, rowspan=2, padx=10, pady=10, sticky="nsew")
+        self.center_panel.grid_rowconfigure(0, weight=1)
+        self.center_panel.grid_columnconfigure(0, weight=1)
 
-        self.log_textbox = ctk.CTkTextbox(center_panel, state="disabled", text_color="#00FF00", fg_color="#1D1D1D")
-        self.log_textbox.grid(row=0, column=0, columnspan=2, padx=10, pady=10, sticky="nsew")
+        # This will be populated after login
+        self.tab_view = None
 
-        self.msg_entry = ctk.CTkEntry(center_panel, placeholder_text="选择用户后输入消息...")
-        self.msg_entry.grid(row=1, column=0, padx=10, pady=10, sticky="ew")
-        self.msg_entry.bind("<Return>", self.send_message)
-
-        self.send_msg_btn = ctk.CTkButton(center_panel, text="发送", width=80, command=self.send_message)
-        self.send_msg_btn.grid(row=1, column=1, padx=10, pady=10)
-
+    def _setup_right_panel(self):
         # 3. Right Panel: File Transfer & Task Manager
         right_panel = ctk.CTkFrame(self)
         right_panel.grid(row=0, column=2, padx=10, pady=10, sticky="nsew")
@@ -208,15 +217,113 @@ class MainFrame(ctk.CTkFrame):
         self.inbox_list_frame = ctk.CTkScrollableFrame(inbox_panel, label_text="文件收件箱")
         self.inbox_list_frame.grid(row=0, column=0, padx=10, pady=10, sticky="nsew")
 
+    def _create_main_tabs(self):
+        """Creates the main content tabs."""
+        self.tab_view = ctk.CTkTabview(self.center_panel)
+        self.tab_view.grid(row=0, column=0, sticky="nsew")
+        self.tab_view.add("消息日志")
+        
+        # --- Tab 1: Messaging and Logs ---
+        chat_tab = self.tab_view.tab("消息日志")
+        chat_tab.grid_rowconfigure(0, weight=1)
+        chat_tab.grid_columnconfigure(0, weight=1)
+
+        self.log_textbox = ctk.CTkTextbox(chat_tab, state="disabled", text_color="#00FF00", fg_color="#1D1D1D")
+        self.log_textbox.grid(row=0, column=0, columnspan=2, padx=10, pady=10, sticky="nsew")
+
+        self.msg_entry = ctk.CTkEntry(chat_tab, placeholder_text="选择用户后输入消息...")
+        self.msg_entry.grid(row=1, column=0, padx=10, pady=10, sticky="ew")
+        self.msg_entry.bind("<Return>", self.send_message)
+
+        self.send_msg_btn = ctk.CTkButton(chat_tab, text="发送", width=80, command=self.send_message)
+        self.send_msg_btn.grid(row=1, column=1, padx=10, pady=10)
+
+    def _create_admin_tab(self):
+        """Creates the Admin Panel tab if the user is an admin."""
+        if not self.tab_view: return
+        
+        self.tab_view.add("管理员面板")
+        admin_tab = self.tab_view.tab("管理员面板")
+        admin_tab.grid_columnconfigure(0, weight=1)
+        admin_tab.grid_rowconfigure(1, weight=1)
+
+        # --- Admin: User Management ---
+        user_mgmt_frame = ctk.CTkFrame(admin_tab)
+        user_mgmt_frame.grid(row=0, column=0, padx=10, pady=10, sticky="nsew")
+        user_mgmt_frame.grid_columnconfigure(0, weight=1)
+
+        user_mgmt_header = ctk.CTkFrame(user_mgmt_frame)
+        user_mgmt_header.pack(fill="x", padx=5, pady=5)
+        ctk.CTkLabel(user_mgmt_header, text="用户管理", font=ctk.CTkFont(weight="bold")).pack(side="left")
+        ctk.CTkButton(user_mgmt_header, text="刷新用户", command=self._refresh_admin_users).pack(side="right")
+
+        self.admin_user_tree = self._create_user_treeview(user_mgmt_frame)
+        self.admin_user_tree.pack(expand=True, fill="both", padx=5, pady=5)
+
+        # --- Admin: Audit Logs ---
+        log_mgmt_frame = ctk.CTkFrame(admin_tab)
+        log_mgmt_frame.grid(row=1, column=0, padx=10, pady=10, sticky="nsew")
+        log_mgmt_frame.grid_columnconfigure(0, weight=1)
+        log_mgmt_frame.grid_rowconfigure(1, weight=1)
+
+        log_mgmt_header = ctk.CTkFrame(log_mgmt_frame)
+        log_mgmt_header.pack(fill="x", padx=5, pady=5)
+        ctk.CTkLabel(log_mgmt_header, text="审计日志", font=ctk.CTkFont(weight="bold")).pack(side="left")
+        ctk.CTkButton(log_mgmt_header, text="刷新日志", command=self._refresh_audit_logs).pack(side="right")
+
+        self.audit_log_textbox = ctk.CTkTextbox(log_mgmt_frame, state="disabled")
+        self.audit_log_textbox.pack(expand=True, fill="both", padx=5, pady=5)
+
+    def _create_user_treeview(self, parent):
+        style = ttk.Style()
+        style.theme_use("default")
+        style.configure("Treeview", 
+            background="#2a2d2e",
+            foreground="white",
+            rowheight=25,
+            fieldbackground="#343638",
+            bordercolor="#343638",
+            borderwidth=0)
+        style.map('Treeview', background=[('selected', '#22559b')])
+        style.configure("Treeview.Heading",
+            background="#565b5e",
+            foreground="white",
+            relief="flat")
+        style.map("Treeview.Heading",
+            background=[('active', '#3484F0')])
+
+        tree = ttk.Treeview(parent, columns=("ID", "Username", "Role", "Dept", "Status"), show='headings')
+        tree.heading("ID", text="ID")
+        tree.heading("Username", text="用户名")
+        tree.heading("Role", text="角色")
+        tree.heading("Dept", text="部门")
+        tree.heading("Status", text="状态")
+
+        tree.column("ID", width=50, anchor="center")
+        tree.column("Username", width=150)
+        tree.column("Role", width=100, anchor="center")
+        tree.column("Dept", width=120)
+        tree.column("Status", width=80, anchor="center")
+        return tree
+
     def post_login_setup(self):
         """Called after login to set up the main view."""
         user_info = self.controller.client_logic.user_info
         self.user_info_label.configure(text=f"用户: {user_info['username']}")
         self.user_role_label.configure(text=f"角色: {user_info['role']} | 部门: {user_info['department']}")
+        
+        # Create UI elements
+        self._create_main_tabs()
+        if user_info['role'] == 'Admin':
+            self._create_admin_tab()
+            self._refresh_admin_users()
+            self._refresh_audit_logs()
+
         self.refresh_user_list()
         self.update_task_list() # Start periodic updates
 
     def log(self, message):
+        if not self.log_textbox: return
         self.log_textbox.configure(state="normal")
         self.log_textbox.insert("end", message + "\n")
         self.log_textbox.configure(state="disabled")
@@ -329,6 +436,39 @@ class MainFrame(ctk.CTkFrame):
                 command=lambda f_id=file_info['id']: self.controller.client_logic.download_file(f_id)
             )
             download_btn.pack(side="right", padx=5)
+
+    def _refresh_admin_users(self):
+        self.controller.client_logic.get_all_users_for_admin()
+
+    def _refresh_audit_logs(self):
+        self.controller.client_logic.get_audit_logs()
+
+    def update_admin_user_list(self, users):
+        """Populates the admin user treeview with all users."""
+        for i in self.admin_user_tree.get_children():
+            self.admin_user_tree.delete(i)
+        
+        for user in users:
+            status = "在线" if user['online'] else "离线"
+            self.admin_user_tree.insert("", "end", values=(
+                user['id'],
+                user['username'],
+                user['role'],
+                user['department'],
+                status
+            ))
+
+    def update_admin_audit_logs(self, logs):
+        """Populates the audit log textbox."""
+        self.audit_log_textbox.configure(state="normal")
+        self.audit_log_textbox.delete("1.0", "end")
+        
+        log_text = ""
+        for log in logs:
+            log_text += f"[{log['timestamp']}] User: {log['username']} (ID: {log['user_id']}) | Action: {log['action']} | Details: {log['details']}\n"
+            
+        self.audit_log_textbox.insert("1.0", log_text)
+        self.audit_log_textbox.configure(state="disabled")
 
 if __name__ == "__main__":
     app = App()

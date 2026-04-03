@@ -599,6 +599,31 @@ def handle_client(conn, addr):
                         })
                     conn.sendall(f"USER_LIST|{json.dumps(all_users_info)}".encode())
 
+                elif message == "GET_ALL_USERS_ADMIN":
+                    if not rbac_control.check_permission(self.users[username]['role'], 'manage_users'):
+                        self._log_audit(username, 'get_all_users', 'System', 'failed', 'Permission denied')
+                        conn.send(b"ERROR|Permission denied.\n")
+                        continue
+                    
+                    self.cursor.execute("SELECT username, role, department, created_at FROM users")
+                    all_users = [dict(row) for row in self.cursor.fetchall()]
+                    for user in all_users:
+                        user['online'] = user['username'] in self.users and self.users[user['username']]['online']
+                    
+                    conn.send(f"ALL_USERS_LIST_ADMIN|{json.dumps(all_users)}\n".encode())
+                    self._log_audit(username, 'get_all_users', 'System', 'success')
+
+                elif message == "GET_AUDIT_LOGS":
+                    if not rbac_control.check_permission(self.users[username]['role'], 'view_audit_log'):
+                        self._log_audit(username, 'get_audit_logs', 'System', 'failed', 'Permission denied')
+                        conn.send(b"ERROR|Permission denied.\n")
+                        continue
+
+                    self.cursor.execute("SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 100") # Limit to recent 100
+                    logs = [dict(row) for row in self.cursor.fetchall()]
+                    conn.send(f"AUDIT_LOGS_DATA|{json.dumps(logs)}\n".encode())
+                    self._log_audit(username, 'get_audit_logs', 'System', 'success')
+
                 elif command == "FILE_INIT":
                     if not rbac_control.check_permission(self.users[current_user]["role"], "send_file"):
                         self._log_audit(current_user, "FILE_INIT", "N/A", "FAIL", "Permission denied")

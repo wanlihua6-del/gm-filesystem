@@ -158,6 +158,16 @@ class ClientLogic:
                         files = json.loads(files_json)
                         if self.ui_update_callback: self.ui_update_callback("offline_files_list", files)
 
+                    elif message.startswith("ALL_USERS_LIST_ADMIN|"):
+                        users_json = message.split("|", 1)[1]
+                        users = json.loads(users_json)
+                        if self.ui_update_callback: self.ui_update_callback("admin_user_list", users)
+
+                    elif message.startswith("AUDIT_LOGS_DATA|"):
+                        logs_json = message.split("|", 1)[1]
+                        logs = json.loads(logs_json)
+                        if self.ui_update_callback: self.ui_update_callback("admin_audit_logs", logs)
+
                     elif message.startswith("FILE_DOWNLOAD_META|"):
                         # 这是文件下载的开始，将剩余的 buffer 交给下载处理器
                         # 注意：这里假设元数据头之后紧接着就是文件内容
@@ -277,3 +287,11 @@ class ClientLogic:
             self.log_callback(f"→ 请求下载文件 ID: {file_id}")
             msg = f"DOWNLOAD_FILE|{file_id}\n"
             self.client.send(msg.encode())
+
+    def get_all_users_for_admin(self):
+        if self.client:
+            self.client.send(b"GET_ALL_USERS_ADMIN\n")
+
+    def get_audit_logs(self):
+        if self.client:
+            self.client.send(b"GET_AUDIT_LOGS\n")
