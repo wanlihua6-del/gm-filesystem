@@ -511,8 +511,16 @@ def handle_client(conn, addr):
                         continue
 
                     self._log_audit(current_user, "GET_USERS", "System", "SUCCESS")
-                    user_list = list(self.users.keys())
-                    conn.sendall(f"USER_LIST|{','.join(user_list)}".encode())
+                    all_users_info = []
+                    for u, u_info in self.users.items():
+                        all_users_info.append({
+                            "username": u,
+                            "online": u_info['online'],
+                            "public_key": u_info.get('pubkey', ''),
+                            "role": u_info.get('role', 'Staff'),
+                            "department": u_info.get('department', 'Default')
+                        })
+                    conn.sendall(f"USER_LIST|{json.dumps(all_users_info)}".encode())
 
                 elif command == "FILE_INIT":
                     if not rbac_control.check_permission(self.users[current_user]["role"], "send_file"):
