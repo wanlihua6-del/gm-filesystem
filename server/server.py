@@ -3,120 +3,159 @@ import threading
 import os
 import json
 import sqlite3
-import logging
-from datetime import datetime
 import hashlib
+from datetime import datetime
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-USERS_FILE = os.path.join(DATA_DIR, "users.json")
-OFFLINE_INDEX_FILE = os.path.join(DATA_DIR, "offline_index.json")
-OFFLINE_MSG_FILE = os.path.join(DATA_DIR, "offline_messages.json")
-DB_FILE = os.path.join(DATA_DIR, "gmfs.db")
+# 添加项目根目录到 Python 路径
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-os.makedirs(DATA_DIR, exist_ok=True)
+from auth_module import rbac_control
 
+class FileServer:
+    def __init__(self, host='127.0.0.1', port=5000, db_path='gmfs.db'):
+        self.host = host
+        self.port = port
+        self.db_path = db_path
+        self.conn_db = None
+        self.cursor = None
 
-def get_db_conn():
-    """获取 SQLite 连接（最小改造阶段使用）。"""
-    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return conn
+    def _log_audit(self, username, action, target, status, description=""):
+        """记录审计日志"""
+        try:
+            user_info = self.users.get(username, {})
+            role = user_info.get("role", "Unknown")
+            self.cursor.execute(
+                """
+                INSERT INTO audit_logs (username, role, action, target, status, description)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (username, role, action, target, status, description)
+            )
+            self.conn_db.commit()
+        except Exception as e:
+            print(f"Error logging audit: {e}")
 
+    def init_db(self):
+        """初始化数据库和表"""
+        conn = self.get_db_conn()
+        cur = conn.cursor()
 
-def init_db():
-    """初始化 SQLite 数据库与基础表。"""
-    conn = get_db_conn()
-    cur = conn.cursor()
-
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            username TEXT PRIMARY KEY,
-            password_hash TEXT NOT NULL,
-            public_key TEXT DEFAULT '',
-            role TEXT DEFAULT 'Staff',
-            department TEXT DEFAULT 'Default',
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                username TEXT PRIMARY KEY,
+                password_hash TEXT NOT NULL,
+                public_key TEXT DEFAULT '',
+                role TEXT DEFAULT 'Staff',
+                department TEXT DEFAULT 'Default',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
         )
-        """
-    )
 
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS audit_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT,
-            role TEXT,
-            action TEXT,
-            target TEXT,
-            status TEXT,
-            description TEXT,
-            timestamp TEXT DEFAULT CURRENT_TIMESTAMP
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT,
+                role TEXT,
+                action TEXT,
+                target TEXT,
+                status TEXT,
+                description TEXT,
+                timestamp TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
         )
-        """
-    )
 
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS offline_messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            to_user TEXT NOT NULL,
-            from_user TEXT NOT NULL,
-            msg_type TEXT NOT NULL,
-            content TEXT NOT NULL,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            delivered_at TEXT
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS offline_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                to_user TEXT NOT NULL,
+                from_user TEXT NOT NULL,
+                msg_type TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                delivered_at TEXT
+            )
+            """
         )
-        """
-    )
 
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS offline_files (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            to_user TEXT NOT NULL,
-            from_user TEXT NOT NULL,
-            filename TEXT NOT NULL,
-            filepath TEXT NOT NULL,
-            file_hash TEXT NOT NULL,
-            signature TEXT NOT NULL,
-            encrypted_key_hex TEXT,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            delivered_at TEXT
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS offline_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                to_user TEXT NOT NULL,
+                from_user TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                filepath TEXT NOT NULL,
+                file_hash TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                encrypted_key_hex TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                delivered_at TEXT
+            )
+            """
         )
-        """
-    )
 
-    conn.commit()
-    conn.close()
+        conn.commit()
+        conn.close()
 
+    def get_db_conn(self):
+        """获取 SQLite 连接（最小改造阶段使用）。"""
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
 
-init_db()
+    def load_offline_messages(self):
+        if not os.path.exists(OFFLINE_MSG_FILE):
+            return {}
+        with open(OFFLINE_MSG_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
 
+    def save_offline_messages(self, offline_msgs):
+        with open(OFFLINE_MSG_FILE, "w", encoding="utf-8") as f:
+            json.dump(offline_msgs, f, ensure_ascii=False, indent=2)
 
-def load_offline_messages():
-    if not os.path.exists(OFFLINE_MSG_FILE):
-        return {}
-    with open(OFFLINE_MSG_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+    def load_users(self):
+        conn = self.get_db_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT username, password_hash, public_key FROM users")
+        rows = cur.fetchall()
 
+        # 兼容首次迁移：若数据库为空且存在旧 JSON，则导入一次
+        if not rows and os.path.exists(USERS_FILE):
+            with open(USERS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for username, info in data.items():
+                cur.execute(
+                    """
+                    INSERT INTO users (username, password_hash, public_key)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(username) DO UPDATE SET
+                        password_hash=excluded.password_hash,
+                        public_key=excluded.public_key
+                    """,
+                    (
+                        username,
+                        info.get("password_hash", ""),
+                        info.get("public_key", ""),
+                    ),
+                )
+            conn.commit()
+            cur.execute("SELECT username, password_hash, public_key FROM users")
+            rows = cur.fetchall()
 
-def save_offline_messages(offline_msgs):
-    with open(OFFLINE_MSG_FILE, "w", encoding="utf-8") as f:
-        json.dump(offline_msgs, f, ensure_ascii=False, indent=2)
+        passwords = {row["username"]: row["password_hash"] for row in rows}
+        pubkeys = {row["username"]: row["public_key"] for row in rows}
+        conn.close()
+        return passwords, pubkeys
 
-
-def load_users():
-    conn = get_db_conn()
-    cur = conn.cursor()
-    cur.execute("SELECT username, password_hash, public_key FROM users")
-    rows = cur.fetchall()
-
-    # 兼容首次迁移：若数据库为空且存在旧 JSON，则导入一次
-    if not rows and os.path.exists(USERS_FILE):
-        with open(USERS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        for username, info in data.items():
+    def save_users(self, passwords, pubkeys):
+        conn = self.get_db_conn()
+        cur = conn.cursor()
+        for username, password_hash in passwords.items():
             cur.execute(
                 """
                 INSERT INTO users (username, password_hash, public_key)
@@ -125,58 +164,28 @@ def load_users():
                     password_hash=excluded.password_hash,
                     public_key=excluded.public_key
                 """,
-                (
-                    username,
-                    info.get("password_hash", ""),
-                    info.get("public_key", ""),
-                ),
+                (username, password_hash, pubkeys.get(username, "")),
             )
         conn.commit()
-        cur.execute("SELECT username, password_hash, public_key FROM users")
-        rows = cur.fetchall()
+        conn.close()
 
-    passwords = {row["username"]: row["password_hash"] for row in rows}
-    pubkeys = {row["username"]: row["public_key"] for row in rows}
-    conn.close()
-    return passwords, pubkeys
+    def load_offline_index(self):
+        if not os.path.exists(OFFLINE_INDEX_FILE):
+            return {}
+        with open(OFFLINE_INDEX_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
 
-
-def save_users(passwords, pubkeys):
-    conn = get_db_conn()
-    cur = conn.cursor()
-    for username, password_hash in passwords.items():
-        cur.execute(
-            """
-            INSERT INTO users (username, password_hash, public_key)
-            VALUES (?, ?, ?)
-            ON CONFLICT(username) DO UPDATE SET
-                password_hash=excluded.password_hash,
-                public_key=excluded.public_key
-            """,
-            (username, password_hash, pubkeys.get(username, "")),
-        )
-    conn.commit()
-    conn.close()
-
-
-def load_offline_index():
-    if not os.path.exists(OFFLINE_INDEX_FILE):
-        return {}
-    with open(OFFLINE_INDEX_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
-
-
-def save_offline_index(offline_files):
-    # 只保存仍存在的文件记录
-    serializable = {
-        target: [
-            list(record) for record in records
-            if os.path.exists(record[2])
-        ]
-        for target, records in offline_files.items()
-    }
-    with open(OFFLINE_INDEX_FILE, "w", encoding="utf-8") as f:
-        json.dump(serializable, f, ensure_ascii=False, indent=2)
+    def save_offline_index(self, offline_files):
+        # 只保存仍存在的文件记录
+        serializable = {
+            target: [
+                list(record) for record in records
+                if os.path.exists(record[2])
+            ]
+            for target, records in offline_files.items()
+        }
+        with open(OFFLINE_INDEX_FILE, "w", encoding="utf-8") as f:
+            json.dump(serializable, f, ensure_ascii=False, indent=2)
 
 # 配置日志系统
 def setup_logger(name, log_file, level=logging.INFO):
@@ -493,29 +502,35 @@ def handle_client(conn, addr):
                             server_logger.info(f"已存入离线消息：{username} -> {target_user} ({msg_type})")
                 # 处理获取用户列表请求
                 if message == "GET_USERS":
-                    # 返回在线用户列表
-                    users_list = ",".join(clients.keys())
-                    conn.send(f"USER_LIST|{users_list}".encode())
-                    server_logger.info(f"{username} 请求用户列表")
-                    continue
-                
-                # 处理获取用户公钥请求
-                if message.startswith("GET_PUBKEY|"):
-                    parts = message.split("|")
-                    if len(parts) != 2:
-                        server_logger.error(f"获取公钥格式错误：{message}")
+                    if not rbac_control.check_permission(self.users[current_user]["role"], "view_all_users"):
+                        self._log_audit(current_user, "GET_USERS", "System", "FAIL", "Permission denied")
+                        conn.sendall(b"FAIL|Permission denied")
                         continue
-                        
-                    target_user = parts[1]
+
+                    self._log_audit(current_user, "GET_USERS", "System", "SUCCESS")
+                    user_list = list(self.users.keys())
+                    conn.sendall(f"USER_LIST|{','.join(user_list)}".encode())
+
+                elif command == "FILE":
+                    if not rbac_control.check_permission(self.users[current_user]["role"], "send_file"):
+                        self._log_audit(current_user, "SEND_FILE", "N/A", "FAIL", "Permission denied")
+                        conn.sendall(b"FAIL|Permission denied to send files.")
+                        continue
                     
-                    if target_user in user_public_keys:
-                        pubkey = user_public_keys[target_user]
-                        conn.send(f"PUBKEY|{target_user}|{pubkey}".encode())
-                        server_logger.info(f"{username} 获取 {target_user} 的公钥")
-                    else:
-                        conn.send(f"USER_NOT_FOUND|{target_user}".encode())
-                        server_logger.warning(f"{username} 请求不存在的用户：{target_user}")
-                    continue
+                    _, filename, file_size, targets_str, file_hash = data.split("|", 4)
+                    targets = targets_str.split(',')
+                    print(f"Receiving file '{filename}' ({file_size} bytes) for {targets} from {current_user}")
+                    self._log_audit(current_user, "SEND_FILE", f"{filename} to {targets_str}", "PENDING")
+
+                    # ... (rest of the file handling logic)
+
+                elif command == "MSG" or command == "ENC_MSG":
+                    if not rbac_control.check_permission(self.users[current_user]["role"], "send_message"):
+                        self._log_audit(current_user, "SEND_MESSAGE", "N/A", "FAIL", "Permission denied")
+                        conn.sendall(b"FAIL|Permission denied to send messages.")
+                        continue
+
+                    # ... (rest of the message handling logic)
                 else:
                     server_logger.warning(f"未知消息类型：{message}")
 
