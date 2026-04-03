@@ -15,6 +15,9 @@ class FileServer:
     def __init__(self, host='127.0.0.1', port=5000, db_path='gmfs.db'):
         self.host = host
         self.port = port
+        self.server_socket = None
+        self.users = {}  # {username: {online: bool, conn: socket, pubkey: str, role: str, dept: str}}
+        self.transfer_tasks = {} # {task_id: {info}}
         self.db_path = db_path
         self.conn_db = None
         self.cursor = None
@@ -511,26 +514,119 @@ def handle_client(conn, addr):
                     user_list = list(self.users.keys())
                     conn.sendall(f"USER_LIST|{','.join(user_list)}".encode())
 
-                elif command == "FILE":
+                elif command == "FILE_INIT":
                     if not rbac_control.check_permission(self.users[current_user]["role"], "send_file"):
-                        self._log_audit(current_user, "SEND_FILE", "N/A", "FAIL", "Permission denied")
-                        conn.sendall(b"FAIL|Permission denied to send files.")
+                        self._log_audit(current_user, "FILE_INIT", "N/A", "FAIL", "Permission denied")
+                        conn.sendall(f"TX_REJECT|{params[0]}|Permission denied".encode())
                         continue
                     
-                    _, filename, file_size, targets_str, file_hash = data.split("|", 4)
-                    targets = targets_str.split(',')
-                    print(f"Receiving file '{filename}' ({file_size} bytes) for {targets} from {current_user}")
-                    self._log_audit(current_user, "SEND_FILE", f"{filename} to {targets_str}", "PENDING")
+                    try:
+                        task_id, filename, file_size_str, file_hash, targets_str = params
+                        file_size = int(file_size_str)
+                        targets = targets_str.split(',')
+                        
+                        # Store task info
+                        self.transfer_tasks[task_id] = {
+                            "from": current_user,
+                            "filename": filename,
+                            "size": file_size,
+                            "hash": file_hash,
+                            "targets": targets,
+                            "received_size": 0,
+                            "chunks": {},
+                            "status": "pending"
+                        }
+                        
+                        # Create a temporary file to assemble chunks
+                        temp_dir = os.path.join("server", "data", "temp")
+                        os.makedirs(temp_dir, exist_ok=True)
+                        self.transfer_tasks[task_id]["filepath"] = os.path.join(temp_dir, task_id)
 
-                    # ... (rest of the file handling logic)
+                        self._log_audit(current_user, "FILE_INIT", f"{filename} to {targets_str}", "SUCCESS")
+                        conn.sendall(f"TX_START|{task_id}".encode())
+                        print(f"Task {task_id} initiated for {filename}.")
 
-                elif command == "MSG" or command == "ENC_MSG":
-                    if not rbac_control.check_permission(self.users[current_user]["role"], "send_message"):
-                        self._log_audit(current_user, "SEND_MESSAGE", "N/A", "FAIL", "Permission denied")
-                        conn.sendall(b"FAIL|Permission denied to send messages.")
+                    except (ValueError, IndexError) as e:
+                        self._log_audit(current_user, "FILE_INIT", "N/A", "FAIL", f"Invalid format: {e}")
+                        conn.sendall(b"FAIL|Invalid FILE_INIT format")
+
+                elif command == "FILE_CHUNK":
+                    try:
+                        task_id, chunk_index_str, chunk_data = data.split("|", 2)
+                        chunk_index = int(chunk_index_str)
+                        task = self.transfer_tasks.get(task_id)
+
+                        if not task or task["from"] != current_user:
+                            # Security: ensure the sender is the task owner
+                            conn.sendall(b"FAIL|Invalid task ID or permission denied")
+                            continue
+                        
+                        # This is a simplified way to store chunks. For production, a more robust
+                        # method (like writing directly to the file at offsets) would be better.
+                        task["chunks"][chunk_index] = chunk_data.encode('latin-1') # Assuming data is sent raw
+                        task["received_size"] += len(chunk_data)
+                        
+                        # Simple progress print on the server
+                        progress = (task['received_size'] / task['size'] * 100) if task['size'] > 0 else 0
+                        sys.stdout.write(f"\rTask {task_id[:8]}: Receiving '{task['filename']}' - {progress:.2f}%")
+                        sys.stdout.flush()
+
+                    except (ValueError, IndexError) as e:
+                        print(f"\nError processing chunk: {e}")
+
+                elif command == "TX_COMPLETE":
+                    task_id = params[0]
+                    task = self.transfer_tasks.get(task_id)
+                    if not task or task["from"] != current_user:
                         continue
 
-                    # ... (rest of the message handling logic)
+                    print(f"\nTask {task_id[:8]} completed by client. Verifying...")
+                    
+                    # Assemble the file from chunks
+                    try:
+                        with open(task["filepath"], "wb") as f:
+                            for i in sorted(task["chunks"].keys()):
+                                f.write(task["chunks"][i])
+                        
+                        # Verify file integrity
+                        received_hash = calculate_sm3(task["filepath"])
+                        if received_hash == task["hash"]:
+                            print(f"File '{task['filename']}' hash verified.")
+                            self._log_audit(current_user, "SEND_FILE", task['filename'], "SUCCESS")
+                            # Distribute file to targets
+                            self._distribute_file(task["from"], task["filename"], task["filepath"], task["targets"])
+                        else:
+                            print(f"File '{task['filename']}' hash mismatch! Expected {task['hash']}, got {received_hash}")
+                            self._log_audit(current_user, "SEND_FILE", task['filename'], "FAIL", "Hash mismatch")
+                        
+                        # Clean up
+                        del self.transfer_tasks[task_id]
+                        os.remove(task["filepath"])
+
+                    except Exception as e:
+                        print(f"Error assembling file for task {task_id}: {e}")
+                        self._log_audit(current_user, "SEND_FILE", task['filename'], "FAIL", f"Server error: {e}")
+
+                elif command == "TX_CANCEL":
+                    task_id = params[0]
+                    if task_id in self.transfer_tasks and self.transfer_tasks[task_id]["from"] == current_user:
+                        del self.transfer_tasks[task_id]
+                        temp_filepath = os.path.join("server", "data", "temp", task_id)
+                        if os.path.exists(temp_filepath):
+                            os.remove(temp_filepath)
+                        self._log_audit(current_user, "SEND_FILE", "N/A", "CANCELLED")
+                        print(f"\nTask {task_id[:8]} cancelled by user.")
+
+                elif command == "KEY_EXCHANGE":
+                    _, username, pubkey = data.split("|", 2)
+                    if username in self.users:
+                        self.users[username]["public_key"] = pubkey
+                        self._log_audit(username, "KEY_EXCHANGE", "System", "SUCCESS")
+                        conn.sendall(f"KEY_EXCHANGE|{username}|{pubkey}".encode())
+                    else:
+                        self._log_audit(username, "KEY_EXCHANGE", "System", "FAIL", "User not found")
+                        conn.sendall(b"FAIL|User not found")
+
                 else:
                     server_logger.warning(f"未知消息类型：{message}")
 

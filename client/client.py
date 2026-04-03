@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from crypto.sm4_crypto import *
 from crypto.sm3_hash import *
 from crypto.sm2_crypto import *
+from client.transfer_manager import TransferManager
 
 # 配置日志系统
 def setup_logger(name, log_file, level=logging.INFO):
@@ -62,6 +63,7 @@ username = None
 private_key, public_key = None, None
 key = generate_sm4_key()
 client_logger.info("生成新的 SM4 会话密钥")
+transfer_manager = None # Will be initialized after login
 
 # 保存其他用户的公钥 {用户名：公钥}
 user_public_keys = {}
@@ -190,9 +192,10 @@ def run_cli_menu():
         print("1. 查看注册用户列表")
         print("2. 发送文件")
         print("3. 发送消息")
-        print("4. 退出")
+        print("4. 管理文件传输")
+        print("5. 退出")
 
-        command = input("\n请输入选项 (1/2/3/4): ").strip()
+        command = input("\n请输入选项 (1-5): ").strip()
 
         if command == "1":
             users = get_user_list()
@@ -209,45 +212,16 @@ def run_cli_menu():
                 print("文件不存在")
                 continue
 
-            filename = os.path.basename(filepath)
             file_hash = calculate_sm3(filepath)
-            client_logger.info(f"计算文件 {filename} 的 SM3 哈希：{file_hash}")
-            print("文件 SM3:", file_hash)
-            signature = sign_message(private_key, file_hash)
-            client_logger.info(f"生成文件 {filename} 的数字签名")
-
-            for target in targets:
-                target_pubkey = get_user_pubkey(target)
-                if not target_pubkey:
-                    print(f"错误：未找到用户 {target}")
-                    continue
-
-                encrypted_key = sm2_encrypt(target_pubkey, key)
-                key_header = f"KEY_EXCHANGE|{target}|{encrypted_key.hex()}\n"
-                client.send(key_header.encode())
-
-                encrypted_path = f"encrypted_{target}_{filename}"
-                encrypt_file(filepath, encrypted_path, key)
-                filesize = os.path.getsize(encrypted_path)
-
-                header = f"FILE|{target}|{filename}|{filesize}|{file_hash}|{signature}\n"
-                client.send(header.encode())
-
-                with open(encrypted_path, "rb") as f:
-                    while True:
-                        chunk = f.read(1024)
-                        if not chunk:
-                            break
-                        client.send(chunk)
-
-                os.remove(encrypted_path)
-                client_logger.info(f"文件 {filename} 已发送给 {target}")
-                print(f"✓ 已发送给 {target}")
+            client_logger.info(f"计算文件 {os.path.basename(filepath)} 的 SM3 哈希：{file_hash}")
+            
+            task_id = transfer_manager.start_new_transfer(filepath, targets, file_hash)
+            print(f"已创建文件传输任务，ID: {task_id[:8]}...")
+            print("服务器确认后将开始传输。使用选项 '4' 查看状态。")
 
         elif command == "3":
-            targets_input = input("\n输入目标用户名（多个用逗号分隔）：")
-            targets = [t.strip() for t in targets_input.split(",") if t.strip()]
-            content = input("输入消息内容：")
+            target = input("\n输入目标用户名：").strip()
+            message_content = input("输入消息内容：").strip()
 
             for target in targets:
                 target_pubkey = get_user_pubkey(target)
@@ -270,13 +244,13 @@ def run_cli_menu():
                     print(f"✗ 向 {target} 发送消息失败：{e}")
 
         elif command == "4":
-            print("\n再见！")
-            client_logger.info(f"用户 {username} 退出系统")
-            client.close()
-            sys.exit(0)
+            manage_transfers()
 
+        elif command == "5":
+            print("正在退出...")
+            break
         else:
-            print("无效的选项，请重新输入")
+            print("无效的选项，请重新输入。")
 
 def load_or_create_sm2_keypair(username):
     """按用户名加载或生成 SM2 密钥对，并持久化到本地文件"""
@@ -293,7 +267,8 @@ def load_or_create_sm2_keypair(username):
     return priv, pub
 
 def get_user_list():
-    """获取所有注册用户列表（使用队列机制，避免与后台线程竞争 socket）"""
+    """向服务器请求当前注册的用户列表。"""
+    request_queue.put("GET_USERS")
     result = {'users': []}
     event = threading.Event()
     
@@ -331,172 +306,47 @@ def get_user_pubkey(target_username):
         print(f"⚠ 获取用户 {target_username} 公钥超时")
         return None
 
-def receive_message():
-    buffer = b""  # 用来缓存 TCP 数据（防止粘包）
-
+def receive_message(client_socket):
+    """在后台线程中接收并处理来自服务器的消息。"""
     while True:
         try:
-            # 先检查是否有队列中的请求需要处理（优先级高）
-            if not request_queue.empty():
-                req, callback = request_queue.get()
-                req_with_newline = req + "\n"
-                client.send(req_with_newline.encode())
-                
-                # 等待服务器响应（带超时）
-                client.settimeout(5.0)
+            message = client_socket.recv(4096).decode()
+            if not message:
+                client_logger.warning("与服务器的连接已断开")
+                print("\n[!] 与服务器的连接已断开。")
+                break
+
+            if message.startswith("FILE_FROM"):
+                _, sender, filename, file_size_str = message.split("|", 3)
+                print(f"\n[+] 收到来自 {sender} 的文件 '{filename}' ({file_size_str} bytes)。正在接收...")
+                # 后续应处理文件接收逻辑
+
+            elif message.startswith("MSG_FROM"):
+                _, sender, msg = message.split("|", 2)
+                print(f"\n[M] {sender}: {msg}")
+
+            elif message.startswith("ENC_MSG_FROM"):
+                _, sender, enc_msg_hex = message.split("|", 2)
                 try:
-                    response = client.recv(4096).decode()
-                    callback(response)
-                except socket.timeout:
-                    print(f"⚠ 请求 {req} 超时")
-                    callback("")
-                finally:
-                    client.settimeout(None)  # 恢复阻塞模式
-                
-                continue
+                    decrypted_msg = sm4_decrypt_data(bytes.fromhex(enc_msg_hex), key)
+                    print(f"\n[S] {sender} (加密): {decrypted_msg}")
+                except Exception as e:
+                    client_logger.error(f"解密来自 {sender} 的消息失败: {e}")
+                    print(f"\n[!] 无法解密来自 {sender} 的消息。")
             
-            # 正常接收服务器推送的消息（设置短超时以便及时响应队列请求）
-            client.settimeout(1.0)  # 1 秒超时，快速返回检查队列
-            try:
-                chunk = client.recv(1024)
-                
-                if not chunk:
-                    break
+            elif message.startswith("TX_"): # Handle transfer manager commands
+                if transfer_manager:
+                    transfer_manager.handle_server_command(message)
+                else:
+                    client_logger.warning(f"收到传输命令 '{message}' 但 TransferManager 未初始化。")
 
-                buffer += chunk
+            else:
+                client_logger.info(f"收到服务器广播: {message}")
+                print(f"\n[*] 服务器通知: {message}")
 
-                # 如果收到一个完整的头部（以 \n 结尾）
-                if b"\n" in buffer:
-
-                    header, buffer = buffer.split(b"\n", 1)
-
-                    message = header.decode()
-
-                    # ========= 接收加密的 SM4 密钥 =========
-                    if message.startswith("KEY_EXCHANGE|"):
-                        parts = message.split("|")
-                        sender = parts[1]
-                        encrypted_key_hex = parts[2]
-                        
-                        # 使用自己的 SM2 私钥解密获得 SM4 密钥
-                        encrypted_key = bytes.fromhex(encrypted_key_hex)
-                        global key
-                        key = sm2_decrypt(private_key, encrypted_key)
-
-                        client_logger.info(f"从 {sender} 接收并解密 SM4 会话密钥成功")
-                        print(f"✓ 已从 {sender} 接收并解密 SM4 会话密钥")
-
-                    # ========= 接收加密消息 =========
-                    elif message.startswith("ENC_MSG|"):
-                        parts = message.split("|")
-                        sender = parts[1]
-                        encrypted_content_hex = parts[2]
-
-                        try:
-                            encrypted_bytes = bytes.fromhex(encrypted_content_hex)
-                            decrypted_bytes = decrypt_data(encrypted_bytes, key)
-                            text = decrypted_bytes.decode("utf-8")
-                            print(f"\n💬 [密] {sender}: {text}")
-                            client_logger.info(f"收到来自 {sender} 的加密消息")
-                        except Exception as e:
-                            print(f"\n💬 [密] 收到来自 {sender} 的加密消息，但解密失败：{e}")
-                            client_logger.error(f"解密来自 {sender} 的消息失败：{e}")
-
-                    # ========= 接收普通消息 =========
-                    elif message.startswith("MSG|"):
-                        parts = message.split("|")
-                        sender = parts[1]
-                        content = "|".join(parts[2:])
-                        print(f"\n💬 {sender}: {content}")
-
-                    # ========= 接收文件 =========
-                    elif message.startswith("FILE_FROM|"):
-
-                        parts = message.split("|")
-                        _, sender, filename, filesize, file_hash, signature = parts
-                        filesize = int(filesize)
-
-                        print(f"\n收到来自 {sender} 的文件 {filename}")
-
-                        client_logger.info(f"收到来自 {sender} 的文件：{filename}，大小：{filesize} 字节")
-
-                        encrypted_path = "encrypted_" + filename
-                        received_size = 0
-
-                        with open(encrypted_path, "wb") as f:
-
-                            # 先写入 buffer 中已有的部分（不超过 filesize）
-                            if len(buffer) > 0:
-                                actual_write = min(len(buffer), filesize)
-                                f.write(buffer[:actual_write])
-                                buffer = buffer[actual_write:]
-                                received_size = actual_write
-
-                            # 继续接收剩余部分（取消超时，防止大文件中断）
-                            client.settimeout(None)
-                            while received_size < filesize:
-                                chunk = client.recv(1024)
-                                need = filesize - received_size
-                                write_data = chunk[:need]
-                                f.write(write_data)
-                                received_size += len(write_data)
-                                # 多余字节归还 buffer
-                                if len(chunk) > need:
-                                    buffer = chunk[need:] + buffer
-
-                        client_logger.info(f"加密文件接收完成：{encrypted_path}")
-                        print("加密文件接收完成")
-
-                        # ===== 验证数字签名 =====
-                        try:
-                            sender_pubkey = user_public_keys.get(sender)
-                            if sender_pubkey:
-                                verify_signature(sender_pubkey, signature, file_hash)
-                                client_logger.info(f"签名验证成功：发送者 {sender} 身份已确认")
-                                print("✓ 发送者身份验证成功")
-                            else:
-                                client_logger.warning(f"未找到发送者 {sender} 的公钥，跳过签名验证")
-                                print("⚠ 未找到发送者公钥，跳过签名验证")
-                        except Exception as e:
-                            client_logger.error(f"签名验证失败：{e}")
-                            print(f"✗ 签名验证失败：{e}")
-
-                        # ===== 解密文件 =====
-                        recv_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "received", username)
-                        os.makedirs(recv_dir, exist_ok=True)
-                        decrypted_path = os.path.join(recv_dir, filename)
-
-                        decrypt_file(encrypted_path, decrypted_path, key)
-
-                        client_logger.info(f"文件已解密：{decrypted_path}")
-                        print(f"文件已解密：{decrypted_path}")
-
-                        # ===== 验证文件完整性 =====
-                        new_hash = calculate_sm3(decrypted_path)
-
-                        print("发送端 Hash:", file_hash)
-                        print("接收端 Hash:", new_hash)
-
-                        if new_hash == file_hash:
-                            client_logger.info(f"文件完整性验证成功：{filename}")
-                            print("文件完整性验证成功✓")
-                        else:
-                            client_logger.error(f"文件完整性验证失败！原始：{file_hash}, 计算：{new_hash}")
-                            print("警告：文件可能被篡改！")
-
-                        # 清理临时加密文件
-                        os.remove(encrypted_path)
-                        client_logger.info(f"临时文件已清理：{encrypted_path}")
-
-                    # ========= 普通消息 =========
-                    else:
-                        print("\n收到消息:", message)
-            
-            except socket.timeout:
-                # 超时是正常的，继续循环检查队列
-                continue
-                
-        except OSError:
+        except ConnectionResetError:
+            client_logger.warning("与服务器的连接已断开")
+            print("\n[!] 与服务器的连接已断开。")
             break
 
         except Exception as e:
@@ -505,20 +355,24 @@ def receive_message():
 
 
 def main():
-    """CLI 主入口。"""
+    """主函数，程序入口。"""
+    global transfer_manager
+
     if not connect_to_server():
-        sys.exit(1)
+        return
 
     if not authenticate_user():
-        if client:
-            client.close()
-        sys.exit(1)
-
-    client_logger.info(f"用户 {username} 完成身份验证")
-    print("\n登录成功，公钥已发送给服务器")
+        client.close()
+        return
+    
+    # 登录成功后，初始化 TransferManager
+    transfer_manager = TransferManager(client, client_logger)
 
     start_message_listener(client)
     run_cli_menu()
+
+    client.close()
+    client_logger.info("已与服务器断开连接")
 
 
 if __name__ == "__main__":
