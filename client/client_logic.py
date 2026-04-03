@@ -119,30 +119,55 @@ class ClientLogic:
             self.client.close()
 
     def _receive_message_loop(self):
+        buffer = b""
         while True:
             try:
-                message = self.client.recv(4096).decode()
-                if not message:
+                # 使用一个循环来确保我们能处理粘包问题
+                data = self.client.recv(4096)
+                if not data:
                     self.log_callback("[!] 与服务器连接断开")
                     break
                 
-                if message.startswith("MSG_FROM"):
-                    _, sender, msg = message.split("|", 2)
-                    if self.ui_update_callback: self.ui_update_callback("new_message", {"sender": sender, "message": msg})
-                elif message.startswith("ENC_MSG_FROM"):
-                    _, sender, enc_msg_hex = message.split("|", 2)
-                    decrypted_msg = sm4_decrypt_data(bytes.fromhex(enc_msg_hex), self.sm4_key)
-                    if self.ui_update_callback: self.ui_update_callback("new_message", {"sender": sender, "message": f"(加密) {decrypted_msg}"})
-                elif message.startswith("TX_"):
-                    if self.transfer_manager:
-                        self.transfer_manager.handle_server_command(message)
-                        if self.ui_update_callback: self.ui_update_callback("task_update")
-                elif message.startswith("USER_LIST|"):
-                     users = json.loads(message.split("|", 1)[1])
-                     if self.ui_update_callback: self.ui_update_callback("user_list", users)
-                else:
-                    self.log_callback(f"[*] 服务器通知: {message}")
+                buffer += data
 
+                # 持续处理缓冲区中的消息，直到没有完整的消息为止
+                while b'\n' in buffer:
+                    message_bytes, buffer = buffer.split(b'\n', 1)
+                    message = message_bytes.decode()
+
+                    if message.startswith("MSG_FROM"):
+                        _, sender, msg = message.split("|", 2)
+                        if self.ui_update_callback: self.ui_update_callback("new_message", {"sender": sender, "message": msg})
+                    
+                    elif message.startswith("ENC_MSG_FROM"):
+                        _, sender, enc_msg_hex = message.split("|", 2)
+                        decrypted_msg = sm4_decrypt_data(bytes.fromhex(enc_msg_hex), self.sm4_key)
+                        if self.ui_update_callback: self.ui_update_callback("new_message", {"sender": sender, "message": f"(加密) {decrypted_msg}"})
+                    
+                    elif message.startswith("TX_"):
+                        if self.transfer_manager:
+                            self.transfer_manager.handle_server_command(message)
+                            if self.ui_update_callback: self.ui_update_callback("task_update")
+                    
+                    elif message.startswith("USER_LIST|"):
+                        users = json.loads(message.split("|", 1)[1])
+                        if self.ui_update_callback: self.ui_update_callback("user_list", users)
+
+                    elif message.startswith("OFFLINE_FILES|"):
+                        files_json = message.split("|", 1)[1]
+                        files = json.loads(files_json)
+                        if self.ui_update_callback: self.ui_update_callback("offline_files_list", files)
+
+                    elif message.startswith("FILE_DOWNLOAD_META|"):
+                        # 这是文件下载的开始，将剩余的 buffer 交给下载处理器
+                        # 注意：这里假设元数据头之后紧接着就是文件内容
+                        self._handle_file_download(message_bytes + b'\n' + buffer)
+                        buffer = b"" # 下载处理器会清空它需要的部分，这里重置
+                        break # 跳出内层while，等待下一次recv
+
+                    else:
+                        self.log_callback(f"[*] 服务器通知: {message}")
+            
             except Exception as e:
                 self.log_callback(f"[!] 消息接收错误: {e}")
                 break
@@ -175,3 +200,80 @@ class ClientLogic:
         file_hash = calculate_sm3(filepath)
         self.transfer_manager.start_new_transfer(filepath, targets, file_hash)
         if self.ui_update_callback: self.ui_update_callback("task_update")
+
+    def _handle_file_download(self, buffer):
+        """处理文件下载逻辑，从缓冲区解析元数据并接收文件。"""
+        try:
+            header, content = buffer.split(b'\n', 1)
+            meta_json = header.decode().split("|", 1)[1]
+            meta = json.loads(meta_json)
+            
+            filename = meta['filename']
+            filesize = int(meta['filesize'])
+            file_hash = meta['file_hash']
+            signature = meta['signature']
+            from_user = meta['from_user']
+            encrypted_key_hex = meta.get('encrypted_key_hex')
+
+            self.log_callback(f"↓ 开始接收文件 '{filename}' (大小: {filesize} bytes) 来自 {from_user}")
+
+            # 确保接收目录存在
+            received_dir = os.path.join("client", "received", self.user_info['username'])
+            os.makedirs(received_dir, exist_ok=True)
+            filepath = os.path.join(received_dir, filename)
+
+            received_size = 0
+            with open(filepath, "wb") as f:
+                if content:
+                    f.write(content)
+                    received_size += len(content)
+                
+                while received_size < filesize:
+                    chunk = self.client.recv(4096)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    received_size += len(chunk)
+
+            self.log_callback(f"✓ 文件 '{filename}' 接收完成。正在校验...")
+
+            # 校验文件
+            received_hash = calculate_sm3(filepath)
+            if received_hash != file_hash:
+                self.log_callback(f"✗ 文件 '{filename}' 哈希校验失败！")
+                os.remove(filepath)
+                return
+
+            sender_pubkey = self.user_public_keys.get(from_user)
+            if not sender_pubkey:
+                self.log_callback(f"✗ 未找到发送者 {from_user} 的公钥，无法验证签名。")
+                # 根据安全策略，可以选择删除或保留文件
+                return
+
+            if not sm2_verify_signature(sender_pubkey, signature, file_hash):
+                self.log_callback(f"✗ 文件 '{filename}' 签名校验失败！")
+                os.remove(filepath)
+                return
+
+            self.log_callback(f"✓ 文件 '{filename}' 校验成功！")
+
+            # 如果文件被加密，则解密
+            if encrypted_key_hex:
+                try:
+                    sm4_key = sm2_decrypt(self.private_key, encrypted_key_hex)
+                    decrypted_filepath = os.path.join(received_dir, f"decrypted_{filename}")
+                    sm4_decrypt_file(filepath, decrypted_filepath, sm4_key)
+                    self.log_callback(f"✓ 文件 '{filename}' 已解密为 'decrypted_{filename}'")
+                    os.remove(filepath) # 删除加密的原始文件
+                except Exception as e:
+                    self.log_callback(f"✗ 文件解密失败: {e}")
+
+        except Exception as e:
+            self.log_callback(f"✗ 处理文件下载时出错: {e}")
+
+    def download_file(self, file_id):
+        """向服务器请求下载文件"""
+        if self.client:
+            self.log_callback(f"→ 请求下载文件 ID: {file_id}")
+            msg = f"DOWNLOAD_FILE|{file_id}\n"
+            self.client.send(msg.encode())

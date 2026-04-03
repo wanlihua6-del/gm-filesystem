@@ -87,6 +87,9 @@ class App(ctk.CTk):
         elif update_type == "task_update":
             if "MainFrame" in self.frames:
                 self.frames["MainFrame"].update_task_list()
+        elif update_type == "offline_files_list":
+            if "MainFrame" in self.frames:
+                self.frames["MainFrame"].update_inbox_list(data)
 
 
 class LoginFrame(ctk.CTkFrame):
@@ -188,7 +191,7 @@ class MainFrame(ctk.CTkFrame):
 
         # 3. Right Panel: File Transfer & Task Manager
         right_panel = ctk.CTkFrame(self)
-        right_panel.grid(row=0, column=2, rowspan=2, padx=10, pady=10, sticky="nsew")
+        right_panel.grid(row=0, column=2, padx=10, pady=10, sticky="nsew")
         right_panel.grid_rowconfigure(1, weight=1)
 
         self.send_file_btn = ctk.CTkButton(right_panel, text="选择并发送文件", command=self.send_file)
@@ -196,6 +199,14 @@ class MainFrame(ctk.CTkFrame):
 
         self.task_list_frame = ctk.CTkScrollableFrame(right_panel, label_text="文件传输任务")
         self.task_list_frame.grid(row=1, column=0, padx=10, pady=10, sticky="nsew")
+
+        # 4. Bottom-Right Panel: Inbox for received files
+        inbox_panel = ctk.CTkFrame(self)
+        inbox_panel.grid(row=1, column=2, padx=10, pady=10, sticky="nsew")
+        inbox_panel.grid_rowconfigure(0, weight=1)
+        
+        self.inbox_list_frame = ctk.CTkScrollableFrame(inbox_panel, label_text="文件收件箱")
+        self.inbox_list_frame.grid(row=0, column=0, padx=10, pady=10, sticky="nsew")
 
     def post_login_setup(self):
         """Called after login to set up the main view."""
@@ -294,6 +305,30 @@ class MainFrame(ctk.CTkFrame):
         # Schedule next update
         self.after(1000, self.update_task_list)
 
+    def update_inbox_list(self, files):
+        """Populates the inbox list with files to be downloaded."""
+        for widget in self.inbox_list_frame.winfo_children():
+            widget.destroy()
+
+        if not files:
+            ctk.CTkLabel(self.inbox_list_frame, text="收件箱为空").pack()
+            return
+
+        for file_info in files:
+            inbox_item_frame = ctk.CTkFrame(self.inbox_list_frame)
+            inbox_item_frame.pack(fill="x", pady=5, padx=5)
+            
+            label_text = f"{file_info['filename']}\nFrom: {file_info['from_user']}"
+            label = ctk.CTkLabel(inbox_item_frame, text=label_text, justify="left")
+            label.pack(side="left", padx=5, expand=True, fill="x")
+
+            download_btn = ctk.CTkButton(
+                inbox_item_frame,
+                text="下载",
+                width=60,
+                command=lambda f_id=file_info['id']: self.controller.client_logic.download_file(f_id)
+            )
+            download_btn.pack(side="right", padx=5)
 
 if __name__ == "__main__":
     app = App()

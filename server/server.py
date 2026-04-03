@@ -192,6 +192,67 @@ class FileServer:
         with open(OFFLINE_INDEX_FILE, "w", encoding="utf-8") as f:
             json.dump(serializable, f, ensure_ascii=False, indent=2)
 
+    def _send_offline_files_list(self, conn, username):
+        """检查并发送用户的离线文件列表"""
+        self.cursor.execute(
+            "SELECT id, from_user, filename, created_at FROM offline_files WHERE to_user = ? AND delivered_at IS NULL",
+            (username,)
+        )
+        files = self.cursor.fetchall()
+        if files:
+            files_data = [dict(row) for row in files]
+            response = f"OFFLINE_FILES|{json.dumps(files_data)}\n"
+            conn.send(response.encode())
+            print(f"Sent offline file list to {username}: {files_data}")
+
+    def _handle_download_request(self, conn, username, file_id):
+        """处理客户端的文件下载请求"""
+        self.cursor.execute(
+            "SELECT * FROM offline_files WHERE id = ? AND to_user = ?",
+            (file_id, username)
+        )
+        file_info = self.cursor.fetchone()
+
+        if not file_info:
+            conn.send(f"DOWNLOAD_ERROR|File with ID {file_id} not found for you.\n".encode())
+            return
+
+        filepath = file_info["filepath"]
+        if not os.path.exists(filepath):
+            conn.send(f"DOWNLOAD_ERROR|File {file_info['filename']} is no longer available on the server.\n".encode())
+            return
+
+        try:
+            # 1. 发送文件元数据
+            file_meta = {
+                "from_user": file_info["from_user"],
+                "filename": file_info["filename"],
+                "filesize": os.path.getsize(filepath),
+                "file_hash": file_info["file_hash"],
+                "signature": file_info["signature"],
+                "encrypted_key_hex": file_info["encrypted_key_hex"]
+            }
+            header = f"FILE_DOWNLOAD_META|{json.dumps(file_meta)}\n"
+            conn.send(header.encode())
+
+            # 2. 发送文件内容
+            with open(filepath, "rb") as f:
+                while chunk := f.read(4096):
+                    conn.send(chunk)
+            
+            print(f"Successfully sent file {file_info['filename']} to {username}")
+
+            # 3. 标记为已送达
+            self.cursor.execute(
+                "UPDATE offline_files SET delivered_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (file_id,)
+            )
+            self.conn_db.commit()
+
+        except Exception as e:
+            print(f"Error during file download for {username}: {e}")
+            conn.send(f"DOWNLOAD_ERROR|An unexpected error occurred: {e}\n".encode())
+
 # 配置日志系统
 def setup_logger(name, log_file, level=logging.INFO):
     """
@@ -317,10 +378,12 @@ def handle_client(conn, addr):
                 server_logger.info(f"用户登录：{username}")
                 conn.send("LOGIN_SUCCESS".encode())
 
-                # 发送在线用户列表
-                online_users = list(clients.keys())
-                users_list = ",".join(online_users)
-                conn.send(f"ONLINE_USERS|{users_list}".encode())
+                # 登录成功后，发送离线文件列表
+                self._send_offline_files_list(conn, username)
+
+                # 广播用户列表更新
+                self._broadcast_user_list()
+
         
         else:
             server_logger.error(f"未知操作类型：{action}")
@@ -384,6 +447,15 @@ def handle_client(conn, addr):
                 header, buffer = buffer.split(b"\n", 1)
 
                 message = header.decode()
+
+                if message.startswith("DOWNLOAD_FILE|"):
+                    try:
+                        _, file_id_str = message.split("|", 1)
+                        file_id = int(file_id_str)
+                        self._handle_download_request(conn, username, file_id)
+                    except (ValueError, IndexError) as e:
+                        print(f"Invalid download request: {message}, error: {e}")
+                    continue
 
                 # 处理密钥交换请求
                 if message.startswith("KEY_EXCHANGE|"):
@@ -470,21 +542,24 @@ def handle_client(conn, addr):
                         # 清理服务器临时文件
                         os.remove(filepath)
 
-                    else:
-                        server_logger.info(f"目标 {target} 不在线，保存为离线文件")
+                    # 目标不在线，将文件信息存入数据库
+                    if not rbac_control.check_permission(self.users[username]['role'], 'send_offline_file'):
+                        self._log_audit(username, 'send_offline_file', target, 'failed', 'Permission denied')
+                        conn.send(b"ERROR|Permission denied to send offline files.\n")
+                        os.remove(filepath) # 删除临时文件
+                        continue
 
-                        if target not in offline_files:
-                            offline_files[target] = []
+                    self.cursor.execute(
+                        """
+                        INSERT INTO offline_files (to_user, from_user, filename, filepath, file_hash, signature, encrypted_key_hex)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (target, username, filename, filepath, file_hash, signature, encrypted_key_hex)
+                    )
+                    self.conn_db.commit()
+                    self._log_audit(username, 'send_offline_file', target, 'success', f"File: {filename}")
+                    conn.send(f"INFO|User {target} is offline. File queued for delivery.\n".encode())
 
-                        # 取出之前暂存的 SM4 密钥（KEY_EXCHANGE 先于 FILE 到达）
-                        encrypted_key_hex = pending_keys.pop((username, target), None)
-                        offline_files[target].append(
-                            (username, filename, filepath, file_hash, signature, encrypted_key_hex)
-                        )
-                        save_offline_index(offline_files)
-
-                        server_logger.info(f"离线文件已保存：{filename}")
-                        conn.send("对方不在线，文件已保存".encode())
                 elif message.startswith("MSG|") or message.startswith("ENC_MSG|"):
                     parts = message.split("|")
                     if len(parts) >= 3:
