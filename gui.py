@@ -7,6 +7,7 @@
 import socket
 import sys
 import os
+import json
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext, filedialog
 import threading
@@ -49,6 +50,7 @@ class SecureFileTransferGUI:
         self.private_key = None
         self.public_key = None
         self.sm4_key = None
+        self.send_lock = threading.Lock()
         
         # 创建界面
         self.create_login_frame()
@@ -140,9 +142,9 @@ class SecureFileTransferGUI:
         left_frame.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
         
         # 用户列表
-        tk.Label(left_frame, text="注册用户列表:", font=("微软雅黑", 10, "bold")).pack(pady=5)
-        
-        self.users_listbox = tk.Listbox(left_frame, width=20, height=10, font=("微软雅黑", 10))
+        tk.Label(left_frame, text="注册用户列表（可多选）:", font=("微软雅黑", 10, "bold")).pack(pady=5)
+
+        self.users_listbox = tk.Listbox(left_frame, width=20, height=10, font=("微软雅黑", 10), selectmode=tk.MULTIPLE)
         self.users_listbox.pack(pady=5)
         
         # 刷新按钮
@@ -157,11 +159,24 @@ class SecureFileTransferGUI:
         
         # 发送文件
         tk.Label(left_frame, text="文件传输:", font=("微软雅黑", 10, "bold")).pack(pady=5)
-        
+
         tk.Button(
             left_frame, text="选择并发送文件",
             font=("微软雅黑", 9), width=15,
             command=self.send_file
+        ).pack(pady=5)
+
+        # 发送消息
+        tk.Label(left_frame, text="加密聊天:", font=("微软雅黑", 10, "bold")).pack(pady=5)
+
+        self.msg_entry = tk.Entry(left_frame, width=18, font=("微软雅黑", 9))
+        self.msg_entry.pack(pady=5)
+        self.msg_entry.bind("<Return>", lambda e: self.send_chat_message())
+
+        tk.Button(
+            left_frame, text="发送安全消息",
+            font=("微软雅黑", 9), width=15,
+            command=self.send_chat_message
         ).pack(pady=5)
         
         # 退出按钮
@@ -204,11 +219,22 @@ class SecureFileTransferGUI:
             self.log_message(f"✗ 连接服务器失败：{e}")
             return False
     
-    def generate_keys(self):
-        """生成 SM2 密钥对和 SM4 会话密钥"""
-        self.private_key, self.public_key = generate_sm2_keypair()
+    def generate_keys(self, username):
+        """加载或生成 SM2 密钥对和 SM4 会话密钥（SM2 密钥对按用户名持久化）"""
+        keys_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"keys_{username}.json")
+        if os.path.exists(keys_file):
+            with open(keys_file, "r") as f:
+                data = json.load(f)
+            self.private_key = data["private_key"]
+            self.public_key = data["public_key"]
+            self.log_message("✓ 已加载持久化 SM2 密钥对")
+        else:
+            self.private_key, self.public_key = generate_sm2_keypair()
+            with open(keys_file, "w") as f:
+                json.dump({"private_key": self.private_key, "public_key": self.public_key}, f)
+            self.log_message("✓ 已生成并保存新的 SM2 密钥对")
         self.sm4_key = generate_sm4_key()
-        self.log_message("✓ 已生成 SM2 密钥对和 SM4 会话密钥")
+        self.log_message("✓ 已生成 SM4 会话密钥")
     
     def register_user(self):
         """处理用户注册"""
@@ -236,11 +262,12 @@ class SecureFileTransferGUI:
                 self.root.after(0, lambda: self.login_btn.config(state=tk.NORMAL))
                 return
             
-            self.generate_keys()
-            
+            self.generate_keys(username)
+
             # 发送注册请求
             pubkey_str = self.public_key.hex() if isinstance(self.public_key, bytes) else self.public_key
-            register_msg = f"REGISTER|{username}|{password}|{pubkey_str}"
+            password_hash = sm3.sm3_hash(func.bytes_to_list(password.encode()))
+            register_msg = f"REGISTER|{username}|{password_hash}|{pubkey_str}"
             self.client.send(register_msg.encode())
             
             response = self.client.recv(1024).decode()
@@ -296,11 +323,12 @@ class SecureFileTransferGUI:
                 self.root.after(0, lambda: self.login_btn.config(state=tk.NORMAL))
                 return
             
-            self.generate_keys()
-            
+            self.generate_keys(username)
+
             # 发送登录请求
             pubkey_str = self.public_key.hex() if isinstance(self.public_key, bytes) else self.public_key
-            login_msg = f"LOGIN|{username}|{password}|{pubkey_str}"
+            password_hash = sm3.sm3_hash(func.bytes_to_list(password.encode()))
+            login_msg = f"LOGIN|{username}|{password_hash}|{pubkey_str}"
             self.client.send(login_msg.encode())
             
             response = self.client.recv(1024).decode()
@@ -345,8 +373,9 @@ class SecureFileTransferGUI:
         pubkey_str = self.public_key.hex() if isinstance(self.public_key, bytes) else self.public_key
         self.user_info_label.config(text=f"当前用户：{self.username} | SM4 密钥：{self.sm4_key.hex()[:16]}...")
         
-        # 先启动消息接收线程
+        # 先启动消息接收线程，然后发送 READY 信号通知服务器可以发送离线文件
         threading.Thread(target=self.receive_messages, daemon=True).start()
+        self.client.send(b"READY\n")
         
         # 等待 100ms 让消息接收线程准备好，然后刷新用户列表
         def refresh_later():
@@ -418,78 +447,72 @@ class SecureFileTransferGUI:
         return result['pubkey']
     
     def send_file(self):
-        """发送加密文件"""
-        # 检查是否选择了目标用户
-        selection = self.users_listbox.curselection()
-        if not selection:
+        """发送加密文件（支持一对多）"""
+        selections = self.users_listbox.curselection()
+        if not selections:
             messagebox.showwarning("警告", "请先选择目标用户！")
             return
-        
-        target = self.users_listbox.get(selection[0])
-        
-        if target == self.username:
+
+        targets = [self.users_listbox.get(i) for i in selections]
+        targets = [t for t in targets if t != self.username]
+        if not targets:
             messagebox.showwarning("警告", "不能发送给自己！")
             return
-        
-        # 使用后台线程获取目标用户公钥，避免阻塞
-        self.log_message(f"正在获取 {target} 的公钥...")
-        target_pubkey = self.get_user_pubkey_sync(target)
-        
-        if not target_pubkey:
-            messagebox.showerror("错误", f"未找到用户 {target} 的公钥！")
-            return
-        
-        # 启动后台线程处理文件发送
-        threading.Thread(target=self._send_file_thread, args=(target, target_pubkey), daemon=True).start()
-    
-    def _send_file_thread(self, target, target_pubkey):
-        """发送文件的后台线程"""
-        # 选择文件
+
         filepath = filedialog.askopenfilename(title="选择要发送的文件")
         if not filepath:
             return
-        
+
+        for target in targets:
+            self.log_message(f"正在获取 {target} 的公钥...")
+            target_pubkey = self.get_user_pubkey_sync(target)
+            if not target_pubkey:
+                messagebox.showerror("错误", f"未找到用户 {target} 的公钥！")
+                continue
+            threading.Thread(target=self._send_file_thread, args=(target, target_pubkey, filepath), daemon=True).start()
+
+    def _send_file_thread(self, target, target_pubkey, filepath):
+        """发送文件的后台线程"""
         filename = os.path.basename(filepath)
         self.log_message(f"📤 准备发送文件：{filename} → {target}")
-        
+
         # 计算文件哈希
         file_hash = calculate_sm3(filepath)
         self.log_message(f"  └─ SM3 哈希：{file_hash[:32]}...")
-        
+
         # 生成数字签名
         signature = sign_message(self.private_key, file_hash)
         self.log_message(f"  └─ 已生成数字签名")
-        
+
+        # 快照当前 sm4_key，避免并发时被 KEY_EXCHANGE 覆盖
+        sm4_key_snapshot = self.sm4_key
+
         # 使用目标用户公钥加密 SM4 密钥
-        encrypted_key = sm2_encrypt(target_pubkey, self.sm4_key)
+        encrypted_key = sm2_encrypt(target_pubkey, sm4_key_snapshot)
         self.log_message(f"  └─ 已加密 SM4 密钥")
-        
-        # 发送密钥交换请求
-        key_header = f"KEY_EXCHANGE|{target}|{encrypted_key.hex()}\n"
-        self.client.send(key_header.encode())
-        
-        # 加密文件
-        encrypted_path = "encrypted_" + filename
-        encrypt_file(filepath, encrypted_path, self.sm4_key)
+
+        # 加密文件（在锁外完成，不占用 socket）
+        encrypted_path = f"encrypted_{target}_{filename}"
+        encrypt_file(filepath, encrypted_path, sm4_key_snapshot)
         filesize = os.path.getsize(encrypted_path)
-        
-        self.log_message(f"  └─ 文件已加密：{encrypted_path}")
-        
-        # 发送文件头
-        header = f"FILE|{target}|{filename}|{filesize}|{file_hash}|{signature}\n"
-        self.client.send(header.encode())
-        
-        # 发送文件内容
-        with open(encrypted_path, "rb") as f:
-            while True:
-                chunk = f.read(1024)
-                if not chunk:
-                    break
-                self.client.send(chunk)
-        
-        self.log_message(f"✓ 文件发送完成：{filename}")
-        
-        # 清理临时文件
+        self.log_message(f"  └─ 文件已加密")
+
+        # 用锁保证单次完整发送不与其他线程交错
+        with self.send_lock:
+            key_header = f"KEY_EXCHANGE|{target}|{encrypted_key.hex()}\n"
+            self.client.send(key_header.encode())
+
+            header = f"FILE|{target}|{filename}|{filesize}|{file_hash}|{signature}\n"
+            self.client.send(header.encode())
+
+            with open(encrypted_path, "rb") as f:
+                while True:
+                    chunk = f.read(1024)
+                    if not chunk:
+                        break
+                    self.client.send(chunk)
+
+        self.log_message(f"✓ 文件发送完成：{filename} → {target}")
         os.remove(encrypted_path)
     
     def receive_messages(self):
@@ -512,8 +535,9 @@ class SecureFileTransferGUI:
                     if message.startswith("KEY_EXCHANGE|"):
                         self.handle_key_exchange(message)
                     elif message.startswith("FILE_FROM|"):
-                        self.handle_file_receive(message, buffer)
-                        buffer = b""
+                        buffer = self.handle_file_receive(message, buffer)
+                    elif message.startswith("MSG|") or message.startswith("ENC_MSG|"):
+                        self.handle_incoming_message(message)
                     elif message.startswith("ONLINE_USERS|"):
                         self.refresh_user_list()
                     
@@ -525,29 +549,99 @@ class SecureFileTransferGUI:
     def handle_key_exchange(self, message):
         """
         处理密钥交换消息
-        
+
         参数:
             message: KEY_EXCHANGE 消息字符串
         """
         parts = message.split("|")
         sender = parts[1]
         encrypted_key_hex = parts[2]
-        
+
         self.log_message(f"📥 收到来自 {sender} 的加密密钥")
-        
+
         # 解密 SM4 密钥
         encrypted_key = bytes.fromhex(encrypted_key_hex)
-        self.sm4_key = sm2_decrypt(self.private_key, encrypted_key)
-        
-        self.log_message(f"✓ 已解密获得 SM4 会话密钥")
+        try:
+            self.sm4_key = sm2_decrypt(self.private_key, encrypted_key)
+            self.log_message(f"✓ 已解密获得 SM4 会话密钥")
+        except Exception as e:
+            self.log_message(f"✗ 会话密钥解密失败：{e}")
+
+    def handle_incoming_message(self, message):
+        """处理收到的文本消息"""
+        parts = message.split("|")
+        msg_type = parts[0]
+        sender = parts[1]
+        content = "|".join(parts[2:])
+
+        if msg_type == "ENC_MSG":
+            try:
+                encrypted_bytes = bytes.fromhex(content)
+                decrypted_bytes = decrypt_data(encrypted_bytes, self.sm4_key)
+                text = decrypted_bytes.decode("utf-8")
+                self.log_message(f"💬 [密] {sender}: {text}")
+            except Exception as e:
+                self.log_message(f"💬 [密] 收到来自 {sender} 的加密消息，但解密失败：{e}")
+        else:
+            self.log_message(f"💬 {sender}: {content}")
+
+    def send_chat_message(self):
+        """发送加密聊天消息"""
+        content = self.msg_entry.get().strip()
+        if not content:
+            return
+
+        indices = self.users_listbox.curselection()
+        if not indices:
+            messagebox.showwarning("提示", "请先在左侧选择消息接收者！")
+            return
+
+        targets = [self.users_listbox.get(i) for i in indices]
+        self.msg_entry.delete(0, tk.END)
+
+        for target in targets:
+            self.log_message(f"📤 正在发送消息给 {target}...")
+
+            # 获取目标公钥并发送
+            threading.Thread(target=self._send_chat_thread, args=(target, content), daemon=True).start()
+
+    def _send_chat_thread(self, target, content):
+        """发送消息的后台线程"""
+        target_pubkey = self.get_user_pubkey_sync(target)
+        if not target_pubkey:
+            self.log_message(f"✗ 无法发送消息：未找到 {target} 的公钥")
+            return
+
+        try:
+            # 1. 密钥交换
+            sm4_key_snapshot = self.sm4_key
+            encrypted_key = sm2_encrypt(target_pubkey, sm4_key_snapshot)
+
+            # 2. 加密消息内容
+            encrypted_content = encrypt_data(content.encode("utf-8"), sm4_key_snapshot)
+
+            with self.send_lock:
+                # 发送密钥
+                key_header = f"KEY_EXCHANGE|{target}|{encrypted_key.hex()}\n"
+                self.client.send(key_header.encode())
+
+                # 发送加密消息
+                msg_header = f"ENC_MSG|{target}|{encrypted_content.hex()}\n"
+                self.client.send(msg_header.encode())
+
+            self.log_message(f"✓ 消息已发送给 {target}")
+        except Exception as e:
+            self.log_message(f"✗ 发送消息给 {target} 失败：{e}")
     
     def handle_file_receive(self, message, buffer):
         """
         处理文件接收消息
-        
+
         参数:
             message: FILE_FROM 消息头
             buffer: 包含文件数据的缓冲区
+        返回:
+            接收文件后剩余的 buffer 数据
         """
         parts = message.split("|")
         sender = parts[1]
@@ -555,20 +649,22 @@ class SecureFileTransferGUI:
         filesize = int(parts[3])
         file_hash = parts[4]
         signature = parts[5]
-        
+
         self.log_message(f"📥 收到来自 {sender} 的文件：{filename}")
-        
+
         # 接收加密文件
         received_size = 0
         encrypted_path = "encrypted_" + filename
-        
+        leftover = b""
+
         with open(encrypted_path, "wb") as f:
             # 先写入 buffer 中已有的数据（但不超过 filesize）
             if len(buffer) > 0:
                 actual_write = min(len(buffer), filesize)
                 f.write(buffer[:actual_write])
+                leftover = buffer[actual_write:]
                 received_size = actual_write
-            
+
             # 继续接收剩余数据
             while received_size < filesize:
                 chunk = self.client.recv(1024)
@@ -576,13 +672,15 @@ class SecureFileTransferGUI:
                 write_data = chunk[:need]
                 f.write(write_data)
                 received_size += len(write_data)
+                if len(chunk) > need:
+                    leftover = chunk[need:] + leftover
         
         self.log_message(f"  └─ 加密文件已接收：{filesize} 字节")
         
         # 验证签名
         try:
             # 获取发送方公钥
-            sender_pubkey = self.get_user_pubkey(sender)
+            sender_pubkey = self.get_user_pubkey_sync(sender)
             if sender_pubkey:
                 verify_signature(sender_pubkey, signature, file_hash)
                 self.log_message(f"✓ 发送者身份验证成功")
@@ -592,7 +690,9 @@ class SecureFileTransferGUI:
             self.log_message(f"✗ 签名验证失败：{e}")
         
         # 解密文件
-        decrypted_path = "decrypted_" + filename
+        recv_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "received", self.username)
+        os.makedirs(recv_dir, exist_ok=True)
+        decrypted_path = os.path.join(recv_dir, filename)
         decrypt_file(encrypted_path, decrypted_path, self.sm4_key)
         self.log_message(f"  └─ 文件已解密：{decrypted_path}")
         
@@ -606,6 +706,7 @@ class SecureFileTransferGUI:
         # 清理临时文件
         os.remove(encrypted_path)
         self.log_message(f"✓ 临时文件已清理")
+        return leftover
     
     def exit_system(self):
         """退出系统"""

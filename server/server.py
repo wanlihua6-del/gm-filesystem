@@ -1,8 +1,182 @@
 import socket
 import threading
 import os
+import json
+import sqlite3
 import logging
 from datetime import datetime
+import hashlib
+
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+USERS_FILE = os.path.join(DATA_DIR, "users.json")
+OFFLINE_INDEX_FILE = os.path.join(DATA_DIR, "offline_index.json")
+OFFLINE_MSG_FILE = os.path.join(DATA_DIR, "offline_messages.json")
+DB_FILE = os.path.join(DATA_DIR, "gmfs.db")
+
+os.makedirs(DATA_DIR, exist_ok=True)
+
+
+def get_db_conn():
+    """获取 SQLite 连接（最小改造阶段使用）。"""
+    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    """初始化 SQLite 数据库与基础表。"""
+    conn = get_db_conn()
+    cur = conn.cursor()
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            username TEXT PRIMARY KEY,
+            password_hash TEXT NOT NULL,
+            public_key TEXT DEFAULT '',
+            role TEXT DEFAULT 'Staff',
+            department TEXT DEFAULT 'Default',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT,
+            role TEXT,
+            action TEXT,
+            target TEXT,
+            status TEXT,
+            description TEXT,
+            timestamp TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS offline_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            to_user TEXT NOT NULL,
+            from_user TEXT NOT NULL,
+            msg_type TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            delivered_at TEXT
+        )
+        """
+    )
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS offline_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            to_user TEXT NOT NULL,
+            from_user TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            filepath TEXT NOT NULL,
+            file_hash TEXT NOT NULL,
+            signature TEXT NOT NULL,
+            encrypted_key_hex TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            delivered_at TEXT
+        )
+        """
+    )
+
+    conn.commit()
+    conn.close()
+
+
+init_db()
+
+
+def load_offline_messages():
+    if not os.path.exists(OFFLINE_MSG_FILE):
+        return {}
+    with open(OFFLINE_MSG_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_offline_messages(offline_msgs):
+    with open(OFFLINE_MSG_FILE, "w", encoding="utf-8") as f:
+        json.dump(offline_msgs, f, ensure_ascii=False, indent=2)
+
+
+def load_users():
+    conn = get_db_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT username, password_hash, public_key FROM users")
+    rows = cur.fetchall()
+
+    # 兼容首次迁移：若数据库为空且存在旧 JSON，则导入一次
+    if not rows and os.path.exists(USERS_FILE):
+        with open(USERS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for username, info in data.items():
+            cur.execute(
+                """
+                INSERT INTO users (username, password_hash, public_key)
+                VALUES (?, ?, ?)
+                ON CONFLICT(username) DO UPDATE SET
+                    password_hash=excluded.password_hash,
+                    public_key=excluded.public_key
+                """,
+                (
+                    username,
+                    info.get("password_hash", ""),
+                    info.get("public_key", ""),
+                ),
+            )
+        conn.commit()
+        cur.execute("SELECT username, password_hash, public_key FROM users")
+        rows = cur.fetchall()
+
+    passwords = {row["username"]: row["password_hash"] for row in rows}
+    pubkeys = {row["username"]: row["public_key"] for row in rows}
+    conn.close()
+    return passwords, pubkeys
+
+
+def save_users(passwords, pubkeys):
+    conn = get_db_conn()
+    cur = conn.cursor()
+    for username, password_hash in passwords.items():
+        cur.execute(
+            """
+            INSERT INTO users (username, password_hash, public_key)
+            VALUES (?, ?, ?)
+            ON CONFLICT(username) DO UPDATE SET
+                password_hash=excluded.password_hash,
+                public_key=excluded.public_key
+            """,
+            (username, password_hash, pubkeys.get(username, "")),
+        )
+    conn.commit()
+    conn.close()
+
+
+def load_offline_index():
+    if not os.path.exists(OFFLINE_INDEX_FILE):
+        return {}
+    with open(OFFLINE_INDEX_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_offline_index(offline_files):
+    # 只保存仍存在的文件记录
+    serializable = {
+        target: [
+            list(record) for record in records
+            if os.path.exists(record[2])
+        ]
+        for target, records in offline_files.items()
+    }
+    with open(OFFLINE_INDEX_FILE, "w", encoding="utf-8") as f:
+        json.dump(serializable, f, ensure_ascii=False, indent=2)
 
 # 配置日志系统
 def setup_logger(name, log_file, level=logging.INFO):
@@ -60,11 +234,11 @@ server_logger.info("服务器启动，等待连接...")
 # 用字典保存在线用户
 # 格式：{用户名：连接对象}
 clients = {}
-# 保存用户公钥 {用户名：公钥 hex}
-user_public_keys = {}
-# 保存用户密码 {用户名：密码}
-user_passwords = {}
-offline_files = {}
+# 从文件加载持久化数据
+user_passwords, user_public_keys = load_users()
+offline_files = load_offline_index()
+# 暂存离线密钥交换 {(sender, target): encrypted_key_hex}
+pending_keys = {}
 
 def handle_client(conn, addr):
     server_logger.info(f"客户端连接：{addr}")
@@ -104,7 +278,8 @@ def handle_client(conn, addr):
                 user_passwords[username] = password
                 user_public_keys[username] = user_public_key
                 clients[username] = conn
-                
+                save_users(user_passwords, user_public_keys)
+
                 server_logger.info(f"用户注册：{username}，公钥：{user_public_key[:20]}...")
                 conn.send("REGISTER_SUCCESS".encode())
                 server_logger.info(f"注册成功：{username}")
@@ -122,11 +297,12 @@ def handle_client(conn, addr):
                 if len(parts) == 4:
                     user_public_key = parts[3]
                     user_public_keys[username] = user_public_key
-                
+                    save_users(user_passwords, user_public_keys)
+
                 clients[username] = conn
                 server_logger.info(f"用户登录：{username}")
                 conn.send("LOGIN_SUCCESS".encode())
-                
+
                 # 发送在线用户列表
                 online_users = list(clients.keys())
                 users_list = ",".join(online_users)
@@ -137,13 +313,33 @@ def handle_client(conn, addr):
             conn.send("UNKNOWN_ACTION".encode())
             return
 
+        # ===== 等待客户端就绪信号再发送离线文件 =====
+        ready_signal = conn.recv(16).decode().strip()
+        if ready_signal != "READY":
+            server_logger.warning(f"未收到 READY 信号：{ready_signal}")
+
+        # ===== 检查是否有离线消息 =====
+        offline_msgs = load_offline_messages()
+        if username in offline_msgs and offline_msgs[username]:
+            for msg in offline_msgs[username]:
+                conn.send((msg + "\n").encode())
+            offline_msgs[username] = []
+            save_offline_messages(offline_msgs)
+            server_logger.info(f"向 {username} 发送了离线消息")
+
         # ===== 检查是否有离线文件 =====
         if username in offline_files:
             server_logger.info(f"用户 {username} 有离线文件，开始发送")
 
-            for sender, filename, filepath in offline_files[username]:
+            for sender, filename, filepath, file_hash, signature, encrypted_key_hex in offline_files[username]:
+                # 先发送 SM4 密钥（若有）
+                if encrypted_key_hex:
+                    key_header = f"KEY_EXCHANGE|{sender}|{encrypted_key_hex}\n"
+                    conn.send(key_header.encode())
+                    server_logger.info(f"转发离线 SM4 密钥：{sender} → {username}")
+
                 filesize = os.path.getsize(filepath)
-                header = f"FILE_FROM|{sender}|{filename}|{filesize}\n"
+                header = f"FILE_FROM|{sender}|{filename}|{filesize}|{file_hash}|{signature}\n"
                 conn.send(header.encode())
 
                 with open(filepath, "rb") as f:
@@ -155,6 +351,7 @@ def handle_client(conn, addr):
 
             # 发送完删除记录
             offline_files.pop(username)
+            save_offline_index(offline_files)
             server_logger.info(f"离线文件发送完成：{username}")
         # 用来缓存TCP数据（防止粘包）
         buffer = b""
@@ -192,8 +389,9 @@ def handle_client(conn, addr):
                         target_conn.send(key_header.encode())
                         server_logger.info(f"密钥已转发：{username} → {target}")
                     else:
-                        server_logger.warning(f"密钥交换失败：目标用户 {target} 不在线")
-                        conn.send("目标用户不在线".encode())
+                        # 目标不在线，暂存密钥供其上线后使用
+                        pending_keys[(username, target)] = encrypted_key_hex
+                        server_logger.info(f"目标 {target} 不在线，SM4 密钥已暂存")
                     continue
 
                 # 处理文件
@@ -232,6 +430,8 @@ def handle_client(conn, addr):
                             write_data = chunk[:need]
                             f.write(write_data)
                             received_size += len(write_data)
+                            if len(chunk) > need:
+                                buffer = chunk[need:] + buffer
 
                     server_logger.info(f"文件接收完成：{filename}")
                     # ===== 文件接收完成后处理转发 =====
@@ -262,15 +462,35 @@ def handle_client(conn, addr):
                         if target not in offline_files:
                             offline_files[target] = []
 
+                        # 取出之前暂存的 SM4 密钥（KEY_EXCHANGE 先于 FILE 到达）
+                        encrypted_key_hex = pending_keys.pop((username, target), None)
                         offline_files[target].append(
-                            (username, filename, filepath, file_hash, signature)
+                            (username, filename, filepath, file_hash, signature, encrypted_key_hex)
                         )
+                        save_offline_index(offline_files)
 
                         server_logger.info(f"离线文件已保存：{filename}")
                         conn.send("对方不在线，文件已保存".encode())
-                elif message.startswith("MSG|"):
-                    _, content = message.split("|", 1)
-                    server_logger.info(f"普通消息：{username} - {content}")
+                elif message.startswith("MSG|") or message.startswith("ENC_MSG|"):
+                    parts = message.split("|")
+                    if len(parts) >= 3:
+                        msg_type = parts[0]
+                        target_user = parts[1]
+                        content = "|".join(parts[2:])
+
+                        forward_msg = f"{msg_type}|{username}|{content}"
+
+                        if target_user in clients:
+                            clients[target_user].send((forward_msg + "\n").encode())
+                            server_logger.info(f"已转发消息：{username} -> {target_user} ({msg_type})")
+                        else:
+                            # 存入离线消息
+                            offline_msgs = load_offline_messages()
+                            if target_user not in offline_msgs:
+                                offline_msgs[target_user] = []
+                            offline_msgs[target_user].append(forward_msg)
+                            save_offline_messages(offline_msgs)
+                            server_logger.info(f"已存入离线消息：{username} -> {target_user} ({msg_type})")
                 # 处理获取用户列表请求
                 if message == "GET_USERS":
                     # 返回在线用户列表

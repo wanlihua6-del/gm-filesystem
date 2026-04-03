@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(pip show:*)",
+      "Bash(python tests/test_end_to_end.py)",
+      "Bash(python tests/test_sm3.py)",
+      "Bash(python tests/test_sm2_sign.py)",
+      "Bash(python tests/test_sm4.py)",
+      "Bash(set PYTHONIOENCODING=utf-8)",
+      "Bash(python -u -c \"import sys; sys.stdout.reconfigure\\(encoding=''utf-8''\\); exec\\(open\\(''tests/test_end_to_end.py'', encoding=''utf-8''\\).read\\(\\)\\)\")",
+      "Bash(python -X utf8 tests/test_end_to_end.py)",
+      "Bash(python -m py_compile client/client.py)",
+      "Bash(python -m py_compile gui.py)"
+    ]
+  }
+}

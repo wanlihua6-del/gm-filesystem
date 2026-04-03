@@ -2,6 +2,7 @@ import socket
 import threading
 import os
 import sys
+import json
 import logging
 from datetime import datetime
 from queue import Queue
@@ -43,10 +44,9 @@ def setup_logger(name, log_file, level=logging.INFO):
     # 创建 logger
     logger = logging.getLogger(name)
     logger.setLevel(level)
-    
-    # 添加处理器
-    logger.addHandler(file_handler)
-    logger.addHandler(console_handler)
+    if not logger.handlers:
+        logger.addHandler(file_handler)
+        logger.addHandler(console_handler)
     
     return logger
 
@@ -56,94 +56,12 @@ PORT = 5000
 # 初始化客户端日志记录器
 client_logger = setup_logger('CLIENT', 'client.log', logging.INFO)
 
-# ===== 1. 生成 SM4 会话密钥（用于文件加密）=====
+# 运行时状态（仅在 main() 中建立连接后使用）
+client = None
+username = None
+private_key, public_key = None, None
 key = generate_sm4_key()
 client_logger.info("生成新的 SM4 会话密钥")
-print("当前 SM4 会话密钥:", key.hex())
-
-# ===== 2. 生成 SM2 密钥对（用于身份认证和密钥交换）=====
-private_key, public_key = generate_sm2_keypair()
-client_logger.info("生成新的 SM2 密钥对")
-
-print("SM2 公钥:", public_key.hex() if isinstance(public_key, bytes) else public_key)
-
-client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-client.connect((HOST, PORT))
-
-print("\n" + "=" * 60)
-print("欢迎使用国密安全文件传输系统")
-print("=" * 60)
-print("\n请选择操作：")
-print("1. 注册新用户")
-print("2. 登录已有账户")
-
-choice = input("\n请输入选项 (1/2): ")
-
-if choice == "1":
-    # 注册新用户
-    username = input("\n请输入用户名：")
-    password = input("请输入密码：")
-    
-    client_logger.info(f"用户 {username} 尝试注册")
-    
-    # 发送注册请求：REGISTER|用户名 | 密码 | 公钥
-    register_msg = f"REGISTER|{username}|{password}|{public_key.hex() if isinstance(public_key, bytes) else public_key}"
-    client.send(register_msg.encode())
-    
-    response = client.recv(1024).decode()
-    
-    if response == "REGISTER_SUCCESS":
-        client_logger.info(f"用户 {username} 注册成功")
-        print(f"\n✓ 注册成功！欢迎 {username}")
-    elif response == "USER_EXISTS":
-        client_logger.warning(f"注册失败：用户 {username} 已存在")
-        print(f"\n✗ 注册失败：用户 {username} 已存在")
-        sys.exit(0)
-    else:
-        client_logger.error(f"注册失败：{response}")
-        print(f"\n✗ 注册失败：{response}")
-        sys.exit(0)
-
-elif choice == "2":
-    # 登录
-    username = input("\n请输入用户名：")
-    password = input("请输入密码：")
-    
-    client_logger.info(f"用户 {username} 尝试登录")
-    
-    # 发送登录请求：LOGIN|用户名 | 密码 | 公钥 (可选)
-    login_msg = f"LOGIN|{username}|{password}|{public_key.hex() if isinstance(public_key, bytes) else public_key}"
-    client.send(login_msg.encode())
-    
-    response = client.recv(1024).decode()
-    
-    if response == "LOGIN_SUCCESS":
-        client_logger.info(f"用户 {username} 登录成功")
-        print(f"\n✓ 登录成功！欢迎 {username}")
-        
-        # 接收在线用户列表
-        users_response = client.recv(4096).decode()
-        if users_response.startswith("ONLINE_USERS|"):
-            online_users = users_response.split("|")[1].split(",")
-            print(f"\n当前在线用户：{', '.join(online_users)}")
-    elif response == "USER_NOT_FOUND":
-        client_logger.warning(f"登录失败：用户 {username} 不存在")
-        print(f"\n✗ 登录失败：用户 {username} 不存在")
-        sys.exit(0)
-    elif response == "WRONG_PASSWORD":
-        client_logger.error(f"登录失败：密码错误")
-        print(f"\n✗ 登录失败：密码错误")
-        sys.exit(0)
-    else:
-        client_logger.error(f"登录失败：{response}")
-        print(f"\n✗ 登录失败：{response}")
-        sys.exit(0)
-else:
-    print("\n无效的选项")
-    sys.exit(0)
-
-client_logger.info(f"用户 {username} 完成身份验证")
-print("\n登录成功，公钥已发送给服务器")
 
 # 保存其他用户的公钥 {用户名：公钥}
 user_public_keys = {}
@@ -151,27 +69,243 @@ user_public_keys = {}
 # 请求队列：用于主线程向后台线程发送请求
 request_queue = Queue()
 
+
+def connect_to_server():
+    """连接到服务器。"""
+    global client
+
+    try:
+        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        client.connect((HOST, PORT))
+        client_logger.info("已连接到服务器")
+        return True
+    except Exception as e:
+        client_logger.error(f"连接服务器失败：{e}")
+        print(f"✗ 连接服务器失败：{e}")
+        return False
+
+
+def authenticate_user():
+    """处理注册/登录流程。"""
+    global username, private_key, public_key
+
+    print("\n" + "=" * 60)
+    print("欢迎使用国密安全文件传输系统")
+    print("=" * 60)
+    print("\n请选择操作：")
+    print("1. 注册新用户")
+    print("2. 登录已有账户")
+
+    choice = input("\n请输入选项 (1/2): ").strip()
+
+    if choice not in {"1", "2"}:
+        print("\n无效的选项")
+        return False
+
+    username = input("\n请输入用户名：").strip()
+    password = input("请输入密码：").strip()
+
+    if not username or not password:
+        print("\n用户名和密码不能为空")
+        return False
+
+    private_key, public_key = load_or_create_sm2_keypair(username)
+    client_logger.info(f"用户 {username} 尝试{'注册' if choice == '1' else '登录'}")
+
+    password_hash = sm3.sm3_hash(func.bytes_to_list(password.encode()))
+    public_key_str = public_key.hex() if isinstance(public_key, bytes) else public_key
+    action = "REGISTER" if choice == "1" else "LOGIN"
+    auth_msg = f"{action}|{username}|{password_hash}|{public_key_str}"
+    client.send(auth_msg.encode())
+
+    # 在发送登录或注册信息后，立即发送公钥
+    # 注意：服务器可能需要调整以在正确的时间点处理这个消息
+    key_exchange_msg = f"KEY_EXCHANGE|{username}|{public_key_str}"
+    client.send(key_exchange_msg.encode())
+
+
+    response = client.recv(1024).decode()
+
+    if choice == "1":
+        role = input("请输入角色 (Admin/Staff): ").strip() or "Staff"
+        department = input("请输入部门: ").strip() or "Default"
+        action = "REGISTER"
+        auth_msg = f"{action}|{username}|{password}|{role}|{department}"
+    else:
+        action = "LOGIN"
+        auth_msg = f"{action}|{username}|{password}"
+
+    client.send(auth_msg.encode())
+
+    response = client.recv(1024).decode()
+
+    if choice == "1":
+        if response.startswith("SUCCESS"):
+            client_logger.info(f"用户 {username} 注册成功")
+            print(f"\n✓ 注册成功！欢迎 {username} (角色: {role}, 部门: {department})")
+            return True
+        else:
+            error_msg = response.split("|")[1] if "|" in response else response
+            client_logger.warning(f"注册失败：{error_msg}")
+            print(f"\n✗ 注册失败：{error_msg}")
+            return False
+
+    if response.startswith("SUCCESS"):
+        client_logger.info(f"用户 {username} 登录成功")
+        # 登录成功后，服务器会紧接着发送用户列表
+        user_list_response = client.recv(4096).decode()
+        if user_list_response.startswith("USER_LIST|"):
+            users = json.loads(user_list_response.split("|", 1)[1])
+            # 更新本地公钥缓存
+            for u_info in users:
+                user_public_keys[u_info['username']] = u_info['public_key']
+            
+            online_users = [u['username'] for u in users if u['online']]
+            print(f"\n✓ 登录成功！欢迎 {username}")
+            print(f"当前在线用户: {', '.join(online_users)}")
+        else:
+            print(f"\n✓ 登录成功！欢迎 {username} (无法获取用户列表)")
+
+        return True
+    else:
+        error_msg = response.split("|")[1] if "|" in response else response
+        client_logger.error(f"登录失败：{error_msg}")
+        print(f"\n✗ 登录失败：{error_msg}")
+        return False
+
+
+def start_message_listener(client_socket):
+    """启动消息接收线程并通知服务器开始发送离线内容。"""
+    threading.Thread(target=receive_message, daemon=True).start()
+    client_socket.send(b"READY\n")
+
+
+def run_cli_menu():
+    """运行命令行菜单。"""
+    global client, username, key
+
+    while True:
+        print("\n" + "=" * 60)
+        print("请选择操作：")
+        print("1. 查看注册用户列表")
+        print("2. 发送文件")
+        print("3. 发送消息")
+        print("4. 退出")
+
+        command = input("\n请输入选项 (1/2/3/4): ").strip()
+
+        if command == "1":
+            users = get_user_list()
+            print(f"\n注册用户列表 ({len(users)} 人):")
+            for i, user in enumerate(users, 1):
+                print(f"  {i}. {user}")
+
+        elif command == "2":
+            targets_input = input("\n输入目标用户名（多个用逗号分隔）：")
+            targets = [t.strip() for t in targets_input.split(",") if t.strip()]
+
+            filepath = input("输入文件路径：").strip()
+            if not os.path.exists(filepath):
+                print("文件不存在")
+                continue
+
+            filename = os.path.basename(filepath)
+            file_hash = calculate_sm3(filepath)
+            client_logger.info(f"计算文件 {filename} 的 SM3 哈希：{file_hash}")
+            print("文件 SM3:", file_hash)
+            signature = sign_message(private_key, file_hash)
+            client_logger.info(f"生成文件 {filename} 的数字签名")
+
+            for target in targets:
+                target_pubkey = get_user_pubkey(target)
+                if not target_pubkey:
+                    print(f"错误：未找到用户 {target}")
+                    continue
+
+                encrypted_key = sm2_encrypt(target_pubkey, key)
+                key_header = f"KEY_EXCHANGE|{target}|{encrypted_key.hex()}\n"
+                client.send(key_header.encode())
+
+                encrypted_path = f"encrypted_{target}_{filename}"
+                encrypt_file(filepath, encrypted_path, key)
+                filesize = os.path.getsize(encrypted_path)
+
+                header = f"FILE|{target}|{filename}|{filesize}|{file_hash}|{signature}\n"
+                client.send(header.encode())
+
+                with open(encrypted_path, "rb") as f:
+                    while True:
+                        chunk = f.read(1024)
+                        if not chunk:
+                            break
+                        client.send(chunk)
+
+                os.remove(encrypted_path)
+                client_logger.info(f"文件 {filename} 已发送给 {target}")
+                print(f"✓ 已发送给 {target}")
+
+        elif command == "3":
+            targets_input = input("\n输入目标用户名（多个用逗号分隔）：")
+            targets = [t.strip() for t in targets_input.split(",") if t.strip()]
+            content = input("输入消息内容：")
+
+            for target in targets:
+                target_pubkey = get_user_pubkey(target)
+                if not target_pubkey:
+                    print(f"错误：未找到用户 {target}")
+                    continue
+
+                try:
+                    encrypted_key = sm2_encrypt(target_pubkey, key)
+                    key_header = f"KEY_EXCHANGE|{target}|{encrypted_key.hex()}\n"
+                    client.send(key_header.encode())
+
+                    encrypted_content = encrypt_data(content.encode("utf-8"), key)
+                    msg_header = f"ENC_MSG|{target}|{encrypted_content.hex()}\n"
+                    client.send(msg_header.encode())
+
+                    client_logger.info(f"已向 {target} 发送加密消息")
+                    print(f"✓ 消息已发送给 {target}")
+                except Exception as e:
+                    print(f"✗ 向 {target} 发送消息失败：{e}")
+
+        elif command == "4":
+            print("\n再见！")
+            client_logger.info(f"用户 {username} 退出系统")
+            client.close()
+            sys.exit(0)
+
+        else:
+            print("无效的选项，请重新输入")
+
+def load_or_create_sm2_keypair(username):
+    """按用户名加载或生成 SM2 密钥对，并持久化到本地文件"""
+    keys_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"keys_{username}.json")
+    if os.path.exists(keys_file):
+        with open(keys_file, "r") as f:
+            data = json.load(f)
+        client_logger.info(f"从文件加载 SM2 密钥对：{keys_file}")
+        return data["private_key"], data["public_key"]
+    priv, pub = generate_sm2_keypair()
+    with open(keys_file, "w") as f:
+        json.dump({"private_key": priv, "public_key": pub}, f)
+    client_logger.info(f"生成并保存新的 SM2 密钥对：{keys_file}")
+    return priv, pub
+
 def get_user_list():
     """获取所有注册用户列表（使用队列机制，避免与后台线程竞争 socket）"""
     result = {'users': []}
     event = threading.Event()
     
     def callback(response):
-        print(f"[DEBUG] get_user_list 收到响应：{response[:50] if response else 'None'}...")
         if response.startswith("USER_LIST|"):
             users = response.split("|")[1].split(",")
             result['users'] = [u for u in users if u]
-            print(f"[DEBUG] 解析到用户：{result['users']}")
         event.set()
-    
-    # 将请求放入队列
-    print(f"[DEBUG] 发送 GET_USERS 请求到队列")
+
     request_queue.put(("GET_USERS", callback))
-    
-    # 等待响应（最多 5 秒）
-    print(f"[DEBUG] 等待服务器响应...")
+
     if event.wait(timeout=5):
-        print(f"[DEBUG] 收到响应，返回 {len(result['users'])} 个用户")
         return result['users']
     else:
         print(f"⚠ 获取用户列表超时")
@@ -183,22 +317,15 @@ def get_user_pubkey(target_username):
     event = threading.Event()
     
     def callback(response):
-        print(f"[DEBUG] get_user_pubkey 收到响应：{response[:50] if response else 'None'}...")
         if response.startswith("PUBKEY|"):
             parts = response.split("|")
             if len(parts) == 3:
                 result['pubkey'] = parts[2]
-                print(f"[DEBUG] 解析到公钥：{result['pubkey'][:20]}...")
         event.set()
-    
-    # 将请求放入队列
-    print(f"[DEBUG] 发送 GET_PUBKEY|{target_username} 请求到队列")
+
     request_queue.put((f"GET_PUBKEY|{target_username}", callback))
-    
-    # 等待响应（最多 5 秒）
-    print(f"[DEBUG] 等待服务器响应...")
+
     if event.wait(timeout=5):
-        print(f"[DEBUG] 收到响应，返回公钥：{'成功' if result['pubkey'] else '失败'}")
         return result['pubkey']
     else:
         print(f"⚠ 获取用户 {target_username} 公钥超时")
@@ -212,17 +339,13 @@ def receive_message():
             # 先检查是否有队列中的请求需要处理（优先级高）
             if not request_queue.empty():
                 req, callback = request_queue.get()
-                print(f"[DEBUG] 后台线程：处理队列请求 {req}")
-                # 添加换行符并发送
                 req_with_newline = req + "\n"
                 client.send(req_with_newline.encode())
-                print(f"[DEBUG] 后台线程：已发送请求 {req_with_newline!r}")
                 
                 # 等待服务器响应（带超时）
                 client.settimeout(5.0)
                 try:
                     response = client.recv(4096).decode()
-                    print(f"[DEBUG] 后台线程：收到响应 {response[:50]}...")
                     callback(response)
                 except socket.timeout:
                     print(f"⚠ 请求 {req} 超时")
@@ -259,10 +382,32 @@ def receive_message():
                         encrypted_key = bytes.fromhex(encrypted_key_hex)
                         global key
                         key = sm2_decrypt(private_key, encrypted_key)
-                        
+
                         client_logger.info(f"从 {sender} 接收并解密 SM4 会话密钥成功")
                         print(f"✓ 已从 {sender} 接收并解密 SM4 会话密钥")
-                        buffer = b""
+
+                    # ========= 接收加密消息 =========
+                    elif message.startswith("ENC_MSG|"):
+                        parts = message.split("|")
+                        sender = parts[1]
+                        encrypted_content_hex = parts[2]
+
+                        try:
+                            encrypted_bytes = bytes.fromhex(encrypted_content_hex)
+                            decrypted_bytes = decrypt_data(encrypted_bytes, key)
+                            text = decrypted_bytes.decode("utf-8")
+                            print(f"\n💬 [密] {sender}: {text}")
+                            client_logger.info(f"收到来自 {sender} 的加密消息")
+                        except Exception as e:
+                            print(f"\n💬 [密] 收到来自 {sender} 的加密消息，但解密失败：{e}")
+                            client_logger.error(f"解密来自 {sender} 的消息失败：{e}")
+
+                    # ========= 接收普通消息 =========
+                    elif message.startswith("MSG|"):
+                        parts = message.split("|")
+                        sender = parts[1]
+                        content = "|".join(parts[2:])
+                        print(f"\n💬 {sender}: {content}")
 
                     # ========= 接收文件 =========
                     elif message.startswith("FILE_FROM|"):
@@ -275,20 +420,29 @@ def receive_message():
 
                         client_logger.info(f"收到来自 {sender} 的文件：{filename}，大小：{filesize} 字节")
 
-                        received_size = len(buffer)
-
                         encrypted_path = "encrypted_" + filename
+                        received_size = 0
 
                         with open(encrypted_path, "wb") as f:
 
-                            # 先写入已经收到的部分
-                            f.write(buffer)
+                            # 先写入 buffer 中已有的部分（不超过 filesize）
+                            if len(buffer) > 0:
+                                actual_write = min(len(buffer), filesize)
+                                f.write(buffer[:actual_write])
+                                buffer = buffer[actual_write:]
+                                received_size = actual_write
 
-                            # 如果文件还没收完
+                            # 继续接收剩余部分（取消超时，防止大文件中断）
+                            client.settimeout(None)
                             while received_size < filesize:
                                 chunk = client.recv(1024)
-                                f.write(chunk)
-                                received_size += len(chunk)
+                                need = filesize - received_size
+                                write_data = chunk[:need]
+                                f.write(write_data)
+                                received_size += len(write_data)
+                                # 多余字节归还 buffer
+                                if len(chunk) > need:
+                                    buffer = chunk[need:] + buffer
 
                         client_logger.info(f"加密文件接收完成：{encrypted_path}")
                         print("加密文件接收完成")
@@ -308,7 +462,9 @@ def receive_message():
                             print(f"✗ 签名验证失败：{e}")
 
                         # ===== 解密文件 =====
-                        decrypted_path = "decrypted_" + filename
+                        recv_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "received", username)
+                        os.makedirs(recv_dir, exist_ok=True)
+                        decrypted_path = os.path.join(recv_dir, filename)
 
                         decrypt_file(encrypted_path, decrypted_path, key)
 
@@ -332,8 +488,6 @@ def receive_message():
                         os.remove(encrypted_path)
                         client_logger.info(f"临时文件已清理：{encrypted_path}")
 
-                        buffer = b""
-
                     # ========= 普通消息 =========
                     else:
                         print("\n收到消息:", message)
@@ -342,106 +496,30 @@ def receive_message():
                 # 超时是正常的，继续循环检查队列
                 continue
                 
+        except OSError:
+            break
+
         except Exception as e:
             print("接收错误:", e)
             break
 
-threading.Thread(target=receive_message, daemon=True).start()
+
+def main():
+    """CLI 主入口。"""
+    if not connect_to_server():
+        sys.exit(1)
+
+    if not authenticate_user():
+        if client:
+            client.close()
+        sys.exit(1)
+
+    client_logger.info(f"用户 {username} 完成身份验证")
+    print("\n登录成功，公钥已发送给服务器")
+
+    start_message_listener(client)
+    run_cli_menu()
 
 
-while True:
-    print("\n" + "=" * 60)
-    print("请选择操作：")
-    print("1. 查看注册用户列表")
-    print("2. 发送文件")
-    print("3. 发送消息")
-    print("4. 退出")
-    
-    command = input("\n请输入选项 (1/2/3/4): ")
-    
-    if command == "1":
-        # 查看用户列表
-        users = get_user_list()
-        print(f"\n注册用户列表 ({len(users)} 人):")
-        for i, user in enumerate(users, 1):
-            print(f"  {i}. {user}")
-    
-    elif command == "2":
-        # 发送文件
-        target = input("\n输入目标用户名：")
-        
-        # 获取目标用户的公钥
-        target_pubkey = get_user_pubkey(target)
-        if not target_pubkey:
-            print(f"错误：未找到用户 {target} 或该用户未在线")
-            continue
-        
-        filepath = input("输入文件路径：")
-
-        if not os.path.exists(filepath):
-            print("文件不存在")
-            continue
-
-        filename = os.path.basename(filepath)
-        
-        # ===== 计算文件 hash =====
-        file_hash = calculate_sm3(filepath)
-
-        client_logger.info(f"计算文件 {filename} 的 SM3 哈希：{file_hash}")
-        print("文件 SM3:", file_hash)
-
-        # ===== 生成数字签名 =====
-        signature = sign_message(private_key, file_hash)
-        client_logger.info(f"生成文件 {filename} 的数字签名")
-
-        # ===== 使用接收方的 SM2 公钥加密 SM4 密钥 =====
-        encrypted_key = sm2_encrypt(target_pubkey, key)
-        client_logger.info(f"使用 {target} 的公钥加密 SM4 密钥")
-        
-        # 发送密钥交换请求
-        key_header = f"KEY_EXCHANGE|{target}|{encrypted_key.hex()}\n"
-        client.send(key_header.encode())
-        client_logger.info(f"已发送加密的 SM4 密钥给 {target}")
-        print("已发送加密的 SM4 密钥")
-
-        # ===== 加密文件 =====
-        encrypted_path = "encrypted_" + filename
-
-        encrypt_file(filepath, encrypted_path, key)
-        client_logger.info(f"使用 SM4 加密文件：{encrypted_path}")
-
-        filesize = os.path.getsize(encrypted_path)
-
-        # 发送文件头：FILE|目标 | 文件名 | 大小|hash| 签名
-        header = f"FILE|{target}|{filename}|{filesize}|{file_hash}|{signature}\n"
-        client.send(header.encode())
-        client_logger.info(f"发送文件 {filename} 给 {target}，大小：{filesize} 字节")
-
-        # 发送加密后的文件
-        with open(encrypted_path, "rb") as f:
-            while True:
-                chunk = f.read(1024)
-                if not chunk:
-                    break
-                client.send(chunk)
-
-        client_logger.info(f"加密文件发送完成：{filename}")
-        print("加密文件发送完成")
-
-        # 清理临时加密文件
-        os.remove(encrypted_path)
-        client_logger.info(f"临时文件已清理：{encrypted_path}")
-
-    elif command == "3":
-        msg = input("格式 目标用户 | 内容：")
-        client.send(("MSG|" + msg).encode())
-        client_logger.info(f"发送消息：{msg}")
-
-    elif command == "4":
-        print("\n再见！")
-        client_logger.info(f"用户 {username} 退出系统")
-        client.close()
-        sys.exit(0)
-    
-    else:
-        print("无效的选项，请重新输入")
+if __name__ == "__main__":
+    main()
