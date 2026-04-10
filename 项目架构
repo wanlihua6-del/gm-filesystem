@@ -1,0 +1,18 @@
+gm_secure_file_system/
+├── .git/
+├── .gitignore
+├── .vscode/
+├── auth_module/
+├── client/
+├── config.ini
+├── crypto/
+├── gmfs.db
+├── requirements.txt
+├── run_client.py
+├── run_server.py
+├── server/
+├── server.log
+├── start_client.bat
+├── start_server.bat
+├── tests/
+└── 文档文件 (*.md)

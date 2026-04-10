@@ -13,7 +13,7 @@ def main():
     config = configparser.ConfigParser()
     # 确保路径正确，相对于此脚本
     config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.ini')
-    config.read(config_path)
+    config.read(config_path, encoding='utf-8')
     
     server_host = config.get('server', 'host', fallback='127.0.0.1')
     server_port = config.getint('server', 'port', fallback=12345)

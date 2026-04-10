@@ -3,7 +3,6 @@ import os
 import threading
 import time
 import uuid
-from queue import Queue
 
 CHUNK_SIZE = 4096  # 4KB per chunk
 
@@ -24,6 +23,13 @@ class TransferTask:
         self.stop_event = threading.Event()
         self.pause_event = threading.Event()
 
+    def _safe_send_control(self, message: str):
+        """发送控制消息，避免连接异常导致线程二次崩溃。"""
+        try:
+            self.client_socket.sendall(message.encode())
+        except Exception as send_error:
+            self.logger.warning(f"Task {self.task_id}: 控制消息发送失败: {send_error}")
+
     def _run(self):
         """The core logic for sending a file in chunks."""
         self.status = "running"
@@ -36,8 +42,8 @@ class TransferTask:
                     if self.stop_event.is_set():
                         self.status = "cancelled"
                         # Inform the server about cancellation
-                        cancel_msg = f"TX_CANCEL|{self.task_id}"
-                        self.client_socket.sendall(cancel_msg.encode())
+                        cancel_msg = f"TX_CANCEL|{self.task_id}\n"
+                        self._safe_send_control(cancel_msg)
                         self.logger.info(f"Task {self.task_id}: Cancelled.")
                         return
 
@@ -51,9 +57,10 @@ class TransferTask:
                     if not chunk:
                         break
                     
-                    # Protocol: FILE_CHUNK|task_id|chunk_index|data
-                    header = f"FILE_CHUNK|{self.task_id}|{chunk_index}|".encode()
-                    self.client_socket.sendall(header + chunk)
+                    # Protocol: FILE_CHUNK|task_id|chunk_index|chunk_hex\n
+                    chunk_hex = chunk.hex()
+                    message = f"FILE_CHUNK|{self.task_id}|{chunk_index}|{chunk_hex}\n"
+                    self.client_socket.sendall(message.encode())
                     
                     self.progress += len(chunk)
                     chunk_index += 1
@@ -63,14 +70,14 @@ class TransferTask:
                 self.status = "completed"
                 self.logger.info(f"Task {self.task_id}: Transfer completed successfully.")
                 # Inform the server about completion
-                complete_msg = f"TX_COMPLETE|{self.task_id}"
-                self.client_socket.sendall(complete_msg.encode())
+                complete_msg = f"TX_COMPLETE|{self.task_id}\n"
+                self._safe_send_control(complete_msg)
         except Exception as e:
             self.status = "error"
             self.logger.error(f"Task {self.task_id}: Error during transfer: {e}")
             # Inform the server about the error
-            error_msg = f"TX_ERROR|{self.task_id}|{e}"
-            self.client_socket.sendall(error_msg.encode())
+            error_msg = f"TX_ERROR|{self.task_id}|{e}\n"
+            self._safe_send_control(error_msg)
 
     def start(self):
         """Starts the file transfer in a new thread."""
@@ -111,9 +118,9 @@ class TransferManager:
         task_id = str(uuid.uuid4())
         task = TransferTask(task_id, filepath, targets, self.client_socket, self.logger)
         
-        # Protocol: FILE_INIT|task_id|filename|file_size|file_hash|targets
+        # Protocol: FILE_INIT|task_id|filename|file_size|file_hash|targets\n
         targets_str = ",".join(targets)
-        init_msg = f"FILE_INIT|{task.task_id}|{task.filename}|{task.file_size}|{file_hash}|{targets_str}"
+        init_msg = f"FILE_INIT|{task.task_id}|{task.filename}|{task.file_size}|{file_hash}|{targets_str}\n"
         
         self.client_socket.sendall(init_msg.encode())
         self.logger.info(f"Sent FILE_INIT for task {task_id}")

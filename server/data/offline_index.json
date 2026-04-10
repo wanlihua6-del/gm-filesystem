@@ -1,1 +1,60 @@
-{}
+{
+  "27b48bd737b3a5d7e9a4c1ea0e8d458f627a0a65d55f9fa1564deef262a10c59": {
+    "filename": "新建 文本文档 (5).txt",
+    "filepath": "c:\\Users\\djj\\Desktop\\bishecode\\gm_secure_file_system\\server\\data\\tmp\\26d13cd3-1f04-43dd-b1a3-48a80703e717_新建 文本文档 (5).txt",
+    "uploader": "b",
+    "upload_time": "2026-04-10T16:29:36.661613",
+    "targets": [
+      "a"
+    ],
+    "encrypted_key": "",
+    "tags": [
+      "txt"
+    ],
+    "size": 973
+  },
+  "76216d474caf3007050414beb136f656c509688376057006fd2a31004db0a49f": {
+    "filename": "接收文件2.txt",
+    "filepath": "c:\\Users\\djj\\Desktop\\bishecode\\gm_secure_file_system\\server\\data\\tmp\\54135669-576a-4f7b-bc22-3f8d5a213625_接收文件2.txt",
+    "uploader": "b",
+    "upload_time": "2026-04-10T15:39:00.012096",
+    "targets": [
+      "a"
+    ],
+    "encrypted_key": "",
+    "tags": [
+      "txt"
+    ],
+    "size": 718
+  },
+  "1ab21d8355cfa17f8e61194831e81a8f22bec8c728fefb747ed035eb5082aa2b": {
+    "filename": "群聊文件.txt",
+    "filepath": "c:\\Users\\djj\\Desktop\\bishecode\\gm_secure_file_system\\server\\data\\tmp\\1cdcb7da-56a7-47c1-b3e7-a8ce22906c22_群聊文件.txt",
+    "uploader": "a",
+    "upload_time": "2026-04-10T20:11:29.387353",
+    "targets": [
+      "b",
+      "c"
+    ],
+    "encrypted_key": "",
+    "tags": [
+      "txt"
+    ],
+    "size": 0
+  },
+  "3b3ba4339b2b9a2c874c1b81af445a0e967dbd8834db6506c9491752b68ddcac": {
+    "filename": "github-recovery-codes.txt",
+    "filepath": "c:\\Users\\djj\\Desktop\\bishecode\\gm_secure_file_system\\server\\data\\tmp\\62af4ab8-6e64-472f-8381-923527288b82_github-recovery-codes.txt",
+    "uploader": "a",
+    "upload_time": "2026-04-10T20:11:29.435193",
+    "targets": [
+      "b",
+      "c"
+    ],
+    "encrypted_key": "",
+    "tags": [
+      "txt"
+    ],
+    "size": 206
+  }
+}

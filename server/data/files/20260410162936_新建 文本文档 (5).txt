@@ -1,0 +1,61 @@
+assume cs:codesg, ds:datasg, ss:stacksg
+
+stacksg segment
+   dw 0, 0, 0, 0, 0, 0, 0, 0
+stacksg ends
+
+datasg segment
+   cleartext db 'We will attck at tomorrow 12:00 pm!', 0
+   ciphertext db 50 dup(0)
+datasg ends
+
+codesg segment
+start:
+   mov ax, datasg
+   mov ds, ax
+
+   lea si, cleartext
+   lea di, ciphertext
+
+next_char:
+   mov al, [si]
+   cmp al, 0
+   je done
+
+   cmp al, 'A'
+   jl not_upper_case
+   cmp al, 'Z'
+   jg not_upper_case
+   add al, 3
+   cmp al, 'Z'
+   jg wrap_upper_case
+   jmp store_char
+wrap_upper_case:
+   sub al, 26
+   jmp store_char
+not_upper_case:
+   cmp al, 'a'
+   jl not_lower_case
+   cmp al, 'z'
+   jg not_lower_case
+   add al, 3
+   cmp al, 'z'
+   jg wrap_lower_case
+   jmp store_char
+wrap_lower_case:
+   sub al, 26
+   jmp store_char
+not_lower_case:
+   jmp store_char
+store_char:
+   mov [di], al
+   inc si
+   inc di
+   jmp next_char
+
+done:
+   mov ah, 4ch
+   int 21h
+
+codesg ends
+end start
